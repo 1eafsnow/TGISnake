@@ -1,0 +1,15 @@
+# Training logs, checkpoints and validation outputs generated under logs/
+logs/
+
+# Python caches and local virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# Local editor and OS files
+.DS_Store
+.idea/
+.vscode/
