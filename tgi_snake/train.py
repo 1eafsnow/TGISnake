@@ -48,6 +48,8 @@ def main():
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--obstacles",type=int,default=12)
     p.add_argument("--iterations",type=int,default=30000)
+    p.add_argument("--ckpt_every", type=int, default=100,
+                   help="Save latest.pt every N completed iterations (always save the final iteration)")
     p.add_argument("--warmup",type=int,default=300)
     p.add_argument("--model_only",type=int,default=300)
     p.add_argument("--collect_steps",type=int,default=8)
@@ -65,6 +67,8 @@ def main():
     if min(args.num_envs, args.iterations, args.warmup, args.collect_steps,
            args.episode_steps, args.batch, args.horizon, args.buffer, args.max_replay_maps) < 1:
         p.error("Training counts must be positive")
+    if args.ckpt_every < 1:
+        p.error("--ckpt_every must be a positive integer")
     if args.seed < 0 or args.obstacles < 0:
         p.error("Seed and obstacle count must be nonnegative")
     torch.manual_seed(args.seed)
@@ -187,7 +191,7 @@ def main():
             optimize((critic(xx).squeeze(-1)-yy).square().mean(),oc,critic.parameters())
         if it%10==0:
             print(f"iter={it} wm={loss.item():.5f} episodes={episodes} success={successes/max(1,episodes):.3f}",flush=True)
-        if it%100==0 or it+1==args.iterations:
+        if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
             ck = dict(control_version=CONTROL_VERSION, observation_version=OBSERVATION_VERSION,
                       observation=observation_spec(), iteration=it,round_index=round_index,actor=actor.state_dict(),world_model=wm.state_dict(),critic=critic.state_dict(),
                       actor_opt=oa.state_dict(),wm_opt=ow.state_dict(),critic_opt=oc.state_dict(),args=vars(args))

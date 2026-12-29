@@ -84,7 +84,7 @@ python scripts/validate.py --device cuda:0 --checkpoint logs/corridor/latest.pt 
 
 默认训练完全 headless，不开启任何网页服务器或渲染。validate / play 是独立验证进程，会占用额外 GPU 仿真资源。
 正式训练默认收集前 300 步随机探索，前 300 迭代训练世界模型，再开启想象优化。
-每 100 迭代写入 latest.pt，保存三个网络及优化器状态。训练目标不是复刻官方权重格式。
+默认每完成 100 次迭代写入 latest.pt，保存三个网络及优化器状态。可用 `--ckpt_every 500` 改为每 500 次迭代保存（必须为正整数）；最后一次迭代始终保存。继续训练时按全局迭代次数计算保存周期，每次覆盖 latest.pt，不生成额外历史文件。训练目标不是复刻官方权重格式。
 
 ## 4. Checkpoint 随机地图验证与远程网页
 
