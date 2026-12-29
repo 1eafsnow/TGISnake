@@ -70,7 +70,7 @@ python scripts/train.py --device cuda:0 --num_envs 32 --seed 42 --obstacles 12 -
 当所有并行 episode 成功、失败或超时后，生成新随机通道，并重建一次 Newton 批量 solver。
 提前结束的环境不在旧地图开始下一 episode，等待期间不写入 replay、不计入成绩。
 使用 --num_envs 1 时，每个单独 episode 结束立即重建地图；此设计避免未知版本下原位改写 Newton 静态碰撞几何，但批次边界有重建开销。
---seed 是可复现的地图序列基础种子，日志打印每轮实际 map_seed；--fixed_map 可关闭动态随机，用于对比调试。
+--seed 是可复现的地图序列基础种子，每轮结束时汇总该轮实际 map_seed；--fixed_map 可关闭动态随机，用于对比调试。
 Replay Buffer 对每个地图的连续转移区间保存对应 Terrain：世界模型监督及想象 rollout 都使用采样数据所属地图。
 --max_replay_maps（默认 64）限制可保留的旧地形数量；仍受 --buffer 转移数量限制。
 尚未实现官方 SGS 地形课程。
@@ -85,6 +85,7 @@ python scripts/validate.py --device cuda:0 --checkpoint logs/corridor/latest.pt 
 默认训练完全 headless，不开启任何网页服务器或渲染。validate / play 是独立验证进程，会占用额外 GPU 仿真资源。
 正式训练默认收集前 300 步随机探索，前 300 迭代训练世界模型，再开启想象优化。
 默认每完成 100 次迭代写入 latest.pt，保存三个网络及优化器状态。可用 `--ckpt_every 500` 改为每 500 次迭代保存（必须为正整数）；最后一次迭代始终保存。继续训练时按全局迭代次数计算保存周期，每次覆盖 latest.pt，不生成额外历史文件。训练目标不是复刻官方权重格式。
+训练仅在整批并行 episode 全部结束、即将重建地图时打印一份汇总（固定地图模式则在整批重置时打印），checkpoint 保存不打印，首次构建也不打印。包含本轮和本次运行累计成功率、失败/超时、真实奖励、episode 长度、世界模型/Actor/Critic 的平均 loss、更新次数、replay 容量和采集速率。loss 按两次地图边界之间实际完成的优化更新统计（replay 可采样旧地图），没有更新的网络显示 N/A；未完成的最后一轮不打印。使用 Warp 警告级别日志，保留警告和错误。恢复运行时统计从本次启动重新累计。
 
 ## 4. Checkpoint 随机地图验证与远程网页
 

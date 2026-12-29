@@ -7,6 +7,7 @@ from .terrain import Corridor, episode_seed
 from .replay_history import MapHistory
 from .sim import SnakeSim
 from .control import CONTROL_VERSION
+from .training_stats import TrainingStats
 from .scan_config import OBSERVATION_VERSION, observation_spec, require_observation_version
 from .learning import Terrain, Geometry, Actor, WorldModel, mlp, OBS, STATE, CONTACT, observe, reward
 
@@ -71,6 +72,12 @@ def main():
         p.error("--ckpt_every must be a positive integer")
     if args.seed < 0 or args.obstacles < 0:
         p.error("Seed and obstacle count must be nonnegative")
+    # Suppress routine Warp initialization/module-load messages, not warnings.
+    import warp as wp
+    if hasattr(wp, "LOG_WARNING") and hasattr(wp.config, "log_level"):
+        wp.config.log_level = wp.LOG_WARNING
+    else:
+        wp.config.quiet = True
     torch.manual_seed(args.seed)
     dev = args.device
     log = Path(args.log_dir)
@@ -93,18 +100,20 @@ def main():
         round_index = int(ck.get("round_index", -1)) + 1
     (log/"config.json").write_text(json.dumps({**vars(args), "observation": observation_spec()}, indent=2))
     replay = Replay(max(args.buffer, args.num_envs), dev, args.max_replay_maps, args.seed)
-    episodes = successes = 0
+    stats = TrainingStats(args.num_envs, dev)
+    completed_iterations = start
+    warming_up = True
+    map_seed = None
     sim = None
     terrain = None
     s = None
     active = None
 
     def new_round():
-        nonlocal sim, terrain, s, active
+        nonlocal sim, terrain, s, active, map_seed
         if sim is not None and args.fixed_map:
             s = sim.reset()
             active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
-            print(f"round={round_index} map_seed={args.seed} (fixed)", flush=True)
             return
         if sim is not None:
             # Newton's compiled MJCF contains static walls. Rebuild only at
@@ -117,14 +126,12 @@ def main():
         sim = SnakeSim(corridor, args.num_envs, dev, args.nconmax, args.njmax)
         s = sim.state()
         active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
-        print(f"round={round_index} map_seed={map_seed} length={corridor.length:.2f}m "
-              f"bends={len(corridor.headings)-1}", flush=True)
 
     new_round()
 
     @torch.no_grad()
     def collect(steps, random=False):
-        nonlocal s, episodes, successes, active, round_index
+        nonlocal s, active, round_index
         for _ in range(steps):
             if random:
                 a = torch.rand((args.num_envs, 6), device=dev)*2-1
@@ -135,15 +142,28 @@ def main():
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            _, done, success = reward(s, nxt, a, terrain, geom)
-            done = done | (sim.steps >= args.episode_steps)
+            rewards, terminal, success = reward(s, nxt, a, terrain, geom)
+            done = terminal | (sim.steps >= args.episode_steps)
             if not torch.isfinite(nxt[active]).all():
                 raise FloatingPointError("Non-finite Newton state")
             replay.push(s[active], a[active], nxt[active], f[active], round_index, terrain)
-            episodes += int((done & active).sum())
-            successes += int((success & done & active).sum())
+            stats.record_step(rewards, active, terminal, done, success, sim.steps)
             active = active & ~done
             if not active.any():
+                phase = ("warmup" if warming_up else
+                         "world_model_only" if completed_iterations < args.model_only else
+                         "actor_critic")
+                print(stats.finish_round(
+                    replay.history,
+                    round_index=round_index,
+                    map_seed=map_seed,
+                    length=sim.corridor.length,
+                    bends=len(sim.corridor.headings) - 1,
+                    fixed_map=args.fixed_map,
+                    iteration=completed_iterations,
+                    iterations=args.iterations,
+                    phase=phase,
+                ), flush=True)
                 round_index += 1
                 new_round()
             else:
@@ -151,14 +171,18 @@ def main():
                 # map; reset their state to avoid instability while waiting.
                 s = sim.reset(~active) if not active.all() else nxt
 
-    collect(args.warmup,True)
+    collect(args.warmup, True)
+    warming_up = False
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
             x,a,y,f,model_terrain = replay.sample(args.batch)
             pred,force = wm(x,a,model_terrain,geom)
-            loss = (pred-y).square().mean()+0.25*((force-f)/50).square().mean()
-            optimize(loss,ow,wm.parameters())
+            state_loss = (pred - y).square().mean()
+            force_loss = ((force - f) / 50).square().mean()
+            loss = state_loss + 0.25 * force_loss
+            optimize(loss, ow, wm.parameters())
+            stats.record_world(loss, state_loss, force_loss)
         if it>=args.model_only:
             x,_,_,_,imag_terrain = replay.sample(args.batch)
             wm.requires_grad_(False)
@@ -182,15 +206,18 @@ def main():
             for t in reversed(range(args.horizon)):
                 ret = rs[t]*masks[t]+0.99*(0.95*ret+0.05*vs[t])*continuations[t]
                 targets.insert(0,ret)
-            optimize(-targets[0].mean(),oa,actor.parameters())
+            actor_loss = -targets[0].mean()
+            optimize(actor_loss, oa, actor.parameters())
+            stats.record_actor(actor_loss)
             wm.requires_grad_(True)
             critic.requires_grad_(True)
             mask = torch.cat(masks).bool()
             xx = torch.cat([v.detach() for v in obs])[mask]
             yy = torch.cat([v.detach() for v in targets])[mask]
-            optimize((critic(xx).squeeze(-1)-yy).square().mean(),oc,critic.parameters())
-        if it%10==0:
-            print(f"iter={it} wm={loss.item():.5f} episodes={episodes} success={successes/max(1,episodes):.3f}",flush=True)
+            critic_loss = (critic(xx).squeeze(-1) - yy).square().mean()
+            optimize(critic_loss, oc, critic.parameters())
+            stats.record_critic(critic_loss)
+        completed_iterations = it + 1
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
             ck = dict(control_version=CONTROL_VERSION, observation_version=OBSERVATION_VERSION,
                       observation=observation_spec(), iteration=it,round_index=round_index,actor=actor.state_dict(),world_model=wm.state_dict(),critic=critic.state_dict(),
