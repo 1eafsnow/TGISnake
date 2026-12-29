@@ -1,0 +1,5 @@
+# Keep the existing CUDA-enabled torch/Newton/Warp/MuJoCo Warp environment.
+# Do not reinstall torch from the generic PyPI CPU wheel.
+numpy
+viser
+trimesh

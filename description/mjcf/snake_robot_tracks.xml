@@ -1,0 +1,127 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="snake_robot_surfacevel_slider">
+  <compiler angle="radian" />
+  <option timestep="0.001" gravity="0 0 -9.81" solver="Newton" iterations="50" integrator="implicitfast" cone="elliptic" />
+  <default>
+    <default class="track_pad">
+      <geom type="box" rgba="1 0.5 0 0.35" friction="1.5 0.005 0.0001" condim="3" surfacevel="0 0 0 0 0 0" contype="2" conaffinity="2" density="0" group="3" />
+    </default>
+  </default>
+  <asset>
+    <mesh name="base_link" content_type="model/stl" file="../meshes/base_link.STL" />
+    <mesh name="front_link" content_type="model/stl" file="../meshes/front_link.STL" />
+    <mesh name="front_track" content_type="model/stl" file="../meshes/front_track.STL" />
+    <mesh name="back_link" content_type="model/stl" file="../meshes/back_link.STL" />
+    <mesh name="back_track" content_type="model/stl" file="../meshes/back_track.STL" />
+  </asset>
+  <worldbody>
+    <body name="base_link" pos="0.12 0 0.46" quat="1 0 0 0">
+      <inertial pos="0 0 0" quat="1 0 0 0" mass="8.000000" diaginertia="0.02460000 0.06566667 0.07106667" />
+      <freejoint name="floating_base" />
+      <geom type="mesh" rgba="0.792157 0.819608 0.933333 1" mesh="base_link" contype="0" conaffinity="0" group="1" pos="-0.12 0 0.04" />
+      <geom name="base_link_collision" type="box" pos="0 0 0" size="0.145 0.075 0.060" rgba="0 1 0 0.25" density="0" friction="0.15 0 0" condim="3" contype="1" conaffinity="1" group="2" />
+      <geom name="base_link_pad" type="box" pos="0 0 -0.08" size="0.145 0.075 0.020" rgba="0 0 1 0.25" density="0" friction="0.05 0 0" condim="3" contype="2" conaffinity="2" group="3" />
+      <body name="front_link" pos="-0.26 0 -0.02149968604" quat="0.707105 0.707108 0 0">
+        <inertial pos="0 0 0" quat="1 0 0 0" mass="1.0" diaginertia="0.000416667 0.001552417 0.001552417" />
+        <joint name="front_joint1" pos="0.0635 0.015 0.074" axis="0 0 1" range="-3.14 3.14" actuatorfrcrange="-100 100" damping="0.8" armature="0.02" />
+        <geom type="mesh" rgba="0.79216 0.81961 0.93333 1" mesh="front_link" contype="0" conaffinity="0" group="1" pos="0.0635 0.015 0.074" />
+        <geom name="front_link_collision" type="capsule" fromto="0.0385 0 0 -0.0385 0 0" size="0.025" rgba="0 1 0 0.25" density="0" friction="0.15 0 0" condim="3" contype="1" conaffinity="1" group="2" />
+        <body name="front_track" pos="-0.4135116586 0 -0.0005002541636" quat="0.707105 -0.707108 -0.000423734 0.000423733">
+          <inertial pos="0 0 0" quat="1 0 0 0" mass="5.0" diaginertia="0.01474833 0.11120833 0.11187333" />
+          <joint name="front_joint2" pos="0.35 0 -0.06" axis="0 0 -1" range="-3.14 3.14" actuatorfrcrange="-100 100" damping="0.8" armature="0.02" />
+          <geom type="mesh" rgba="0.79216 0.81961 0.93333 1" mesh="front_track" contype="0" conaffinity="0" group="1" pos="0.35 0 -0.06" />
+          <geom name="front_track_collision" type="box" pos="0 0 0" size="0.250 0.068 0.065" rgba="0 1 0 0.25" density="0" friction="0.15 0 0" condim="3" contype="1" conaffinity="1" group="2" />
+          <geom name="front_track_pad_00_geom" class="track_pad" pos="-0.21875000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_01_geom" class="track_pad" pos="-0.15625000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_02_geom" class="track_pad" pos="-0.09375000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_03_geom" class="track_pad" pos="-0.03125000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_04_geom" class="track_pad" pos="0.03125000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_05_geom" class="track_pad" pos="0.09375000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_06_geom" class="track_pad" pos="0.15625000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_pad_07_geom" class="track_pad" pos="0.21875000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="front_track_front_arc_00_geom" class="track_pad" pos="-0.251000000 0 -0.060588457" size="0.007502577 0.060 0.010" quat="0.965925826 0 0.258819045 0" />
+          <geom name="front_track_front_arc_01_geom" class="track_pad" pos="-0.257588457 0 -0.054000000" size="0.007502577 0.060 0.010" quat="0.866025404 0 0.500000000 0" />
+          <geom name="front_track_front_arc_02_geom" class="track_pad" pos="-0.260000000 0 -0.018751289" size="0.033751289 0.060 0.010" quat="0.707106781 0 0.707106781 0" />
+          <geom name="front_track_rear_arc_00_geom" class="track_pad" pos="0.251000000 0 -0.060588457" size="0.007502577 0.060 0.010" quat="0.965925826 0 -0.258819045 0" />
+          <geom name="front_track_rear_arc_01_geom" class="track_pad" pos="0.257588457 0 -0.054000000" size="0.007502577 0.060 0.010" quat="0.866025404 0 -0.500000000 0" />
+          <geom name="front_track_rear_arc_02_geom" class="track_pad" pos="0.260000000 0 -0.018751289" size="0.033751289 0.060 0.010" quat="0.707106781 0 -0.707106781 0" />
+          <body name="lidar" pos="-0.2 0 0.11">
+            <site name="lidar_site" type="box" pos="0 0 0" quat="0 0 0 1" size="0.02 0.04 0.03" rgba="1 0 0 0.25" />
+          </body>
+        </body>
+      </body>
+      <body name="back_link" pos="0.26 0 -0.02149968604" quat="0.707105 0.707108 0 0">
+        <inertial pos="0 0 0" quat="1 0 0 0" mass="1.0" diaginertia="0.000416667 0.001552417 0.001552417" />
+        <joint name="back_joint1" pos="-0.0635 0.015 0.074" axis="0 0 1" range="-3.14 3.14" actuatorfrcrange="-100 100" damping="0.8" armature="0.02" />
+        <geom type="mesh" rgba="0.79216 0.81961 0.93333 1" mesh="back_link" contype="0" conaffinity="0" group="1" pos="-0.0635 0.015 0.074" quat="0.99905 0 0 -0.04362" />
+        <geom name="back_link_collision" type="capsule" fromto="-0.0385 0 0 0.0385 0 0" size="0.025" rgba="0 1 0 0.25" density="0" friction="0.15 0 0" condim="3" contype="1" conaffinity="1" group="2" />
+        <body name="back_track" pos="0.4096643937 0 -0.00050028191" quat="0.706162 -0.706165 -0.000423734 0.000423733">
+          <inertial pos="0 0 0" quat="1 0 0 0" mass="5.0" diaginertia="0.01474833 0.11120833 0.11187333" />
+          <joint name="back_joint2" pos="-0.35 0 -0.06" axis="0 0 -1" range="-3.14 3.14" actuatorfrcrange="-100 100" damping="0.8" armature="0.02" />
+          <geom type="mesh" rgba="0.79216 0.81961 0.93333 1" mesh="back_track" contype="0" conaffinity="0" group="1" pos="-0.35 0 -0.067" quat="0.99144 0 0 0.13053" />
+          <geom name="back_track_collision" type="box" pos="0 0 0" size="0.250 0.068 0.065" rgba="0 1 0 0.25" density="0" friction="0.15 0 0" condim="3" contype="1" conaffinity="1" group="2" />
+          <geom name="back_track_pad_00_geom" class="track_pad" pos="-0.21875000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_01_geom" class="track_pad" pos="-0.15625000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_02_geom" class="track_pad" pos="-0.09375000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_03_geom" class="track_pad" pos="-0.03125000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_04_geom" class="track_pad" pos="0.03125000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_05_geom" class="track_pad" pos="0.09375000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_06_geom" class="track_pad" pos="0.15625000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_pad_07_geom" class="track_pad" pos="0.21875000 0 -0.06500000" size="0.03125000 0.060 0.010" />
+          <geom name="back_track_front_arc_00_geom" class="track_pad" pos="-0.251000000 0 -0.060588457" size="0.007502577 0.060 0.010" quat="0.965925826 0 0.258819045 0" />
+          <geom name="back_track_front_arc_01_geom" class="track_pad" pos="-0.257588457 0 -0.054000000" size="0.007502577 0.060 0.010" quat="0.866025404 0 0.500000000 0" />
+          <geom name="back_track_front_arc_02_geom" class="track_pad" pos="-0.260000000 0 -0.018751289" size="0.033751289 0.060 0.010" quat="0.707106781 0 0.707106781 0" />
+          <geom name="back_track_rear_arc_00_geom" class="track_pad" pos="0.251000000 0 -0.060588457" size="0.007502577 0.060 0.010" quat="0.965925826 0 -0.258819045 0" />
+          <geom name="back_track_rear_arc_01_geom" class="track_pad" pos="0.257588457 0 -0.054000000" size="0.007502577 0.060 0.010" quat="0.866025404 0 -0.500000000 0" />
+          <geom name="back_track_rear_arc_02_geom" class="track_pad" pos="0.260000000 0 -0.018751289" size="0.033751289 0.060 0.010" quat="0.707106781 0 -0.707106781 0" />
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude name="exclude_base_front_link" body1="base_link" body2="front_link" />
+    <exclude name="exclude_front_link_track" body1="front_link" body2="front_track" />
+    <exclude name="exclude_base_back_link" body1="base_link" body2="back_link" />
+    <exclude name="exclude_back_link_track" body1="back_link" body2="back_track" />
+    <pair name="base_ground_contact" geom1="floor" geom2="base_link_collision" condim="3" friction="0.15 0.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_link_ground_contact" geom1="floor" geom2="front_link_collision" condim="3" friction="0.15 0.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_shell_ground_contact" geom1="floor" geom2="front_track_collision" condim="3" friction="0.15 0.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_link_ground_contact" geom1="floor" geom2="back_link_collision" condim="3" friction="0.15 0.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_shell_ground_contact" geom1="floor" geom2="back_track_collision" condim="3" friction="0.15 0.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="base_pad_ground_contact" geom1="floor" geom2="base_link_pad" condim="3" friction="0.05 0.05 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_00_ground" geom1="floor" geom2="front_track_pad_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_01_ground" geom1="floor" geom2="front_track_pad_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_02_ground" geom1="floor" geom2="front_track_pad_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_03_ground" geom1="floor" geom2="front_track_pad_03_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_04_ground" geom1="floor" geom2="front_track_pad_04_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_05_ground" geom1="floor" geom2="front_track_pad_05_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_06_ground" geom1="floor" geom2="front_track_pad_06_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_pad_07_ground" geom1="floor" geom2="front_track_pad_07_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_front_arc_00_ground" geom1="floor" geom2="front_track_front_arc_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_front_arc_01_ground" geom1="floor" geom2="front_track_front_arc_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_front_arc_02_ground" geom1="floor" geom2="front_track_front_arc_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_rear_arc_00_ground" geom1="floor" geom2="front_track_rear_arc_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_rear_arc_01_ground" geom1="floor" geom2="front_track_rear_arc_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="front_track_rear_arc_02_ground" geom1="floor" geom2="front_track_rear_arc_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_00_ground" geom1="floor" geom2="back_track_pad_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_01_ground" geom1="floor" geom2="back_track_pad_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_02_ground" geom1="floor" geom2="back_track_pad_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_03_ground" geom1="floor" geom2="back_track_pad_03_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_04_ground" geom1="floor" geom2="back_track_pad_04_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_05_ground" geom1="floor" geom2="back_track_pad_05_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_06_ground" geom1="floor" geom2="back_track_pad_06_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_pad_07_ground" geom1="floor" geom2="back_track_pad_07_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_front_arc_00_ground" geom1="floor" geom2="back_track_front_arc_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_front_arc_01_ground" geom1="floor" geom2="back_track_front_arc_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_front_arc_02_ground" geom1="floor" geom2="back_track_front_arc_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_rear_arc_00_ground" geom1="floor" geom2="back_track_rear_arc_00_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_rear_arc_01_ground" geom1="floor" geom2="back_track_rear_arc_01_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+    <pair name="back_track_rear_arc_02_ground" geom1="floor" geom2="back_track_rear_arc_02_geom" condim="3" friction="1.5 1.0 0 0 0" solref="0.01 1" solimp="0.95 0.99 0.001 0.5 2" />
+  </contact>
+  <actuator>
+    <motor name="f1_motor" joint="front_joint1" ctrlrange="-36 36" ctrllimited="true" />
+    <motor name="f2_motor" joint="front_joint2" ctrlrange="-36 36" ctrllimited="true" />
+    <motor name="b1_motor" joint="back_joint1" ctrlrange="-36 36" ctrllimited="true" />
+    <motor name="b2_motor" joint="back_joint2" ctrlrange="-36 36" ctrllimited="true" />
+  </actuator>
+</mujoco>
