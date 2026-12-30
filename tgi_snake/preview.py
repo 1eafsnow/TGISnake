@@ -6,6 +6,7 @@ import torch
 from .terrain import Corridor, episode_seed
 from .model import BODIES, source_geometry
 from .sim import SnakeSim
+from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 from .control import TRACK_SPEED_LIMIT, CONTROL_VERSION
 from .scan_view import ScanCloud
 from .scan_config import require_observation_version
@@ -21,6 +22,7 @@ def main():
     p.add_argument("--host",default="0.0.0.0")
     p.add_argument("--port",type=int,default=8080)
     p.add_argument("--fps",type=float,default=15)
+    p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ)
     p.add_argument("--hide_scan",action="store_true",help="Hide the TGI terrain scan at startup")
     p.add_argument("--scan_point_size",type=float,default=0.045,help="Scan marker diameter (m)")
     p.add_argument("--run_without_client",action="store_true",help="Do not pause physics when no browser is connected")
@@ -31,11 +33,15 @@ def main():
     args = p.parse_args()
     if not 0<=args.speed<=TRACK_SPEED_LIMIT or args.fps<=0 or args.scan_point_size<=0 or args.episode_seconds<=0 or args.seed<0 or args.obstacles<0:
         p.error(f"speed must be 0–{TRACK_SPEED_LIMIT:g} rad/s and fps must be positive")
+    try:
+        physics_substeps(args.physics_hz)
+    except ValueError as error:
+        p.error(str(error))
     import viser
     from .learning import Actor, Terrain, Geometry, observe
     round_index = 0
     corridor = Corridor(args.seed if args.fixed_map else episode_seed(args.seed, round_index),args.obstacles)
-    sim = SnakeSim(corridor,1,args.device,args.nconmax,args.njmax)
+    sim = SnakeSim(corridor,1,args.device,args.nconmax,args.njmax, physics_hz=args.physics_hz)
     # The fixed-action test uses the exact same terrain/geometry as training.
     terrain = Terrain(corridor).to(args.device)
     geometry = Geometry().to(args.device)
@@ -119,7 +125,7 @@ def main():
                 sim.close()
                 del sim
                 corridor = Corridor(episode_seed(args.seed, round_index), args.obstacles)
-                sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax)
+                sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax, physics_hz=args.physics_hz)
                 terrain = Terrain(corridor).to(args.device)
                 draw_map()
                 for client in server.get_clients().values():

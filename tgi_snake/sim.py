@@ -5,10 +5,12 @@ import tempfile
 import numpy as np
 import torch
 from .model import JOINTS, BODIES, source_geometry, write_scene
+from .wall_contact import wall_geometry_mask, robot_wall_pairs
 from .control import SCALE, JOINT_TORQUE_LIMIT, TRACK_RADIUS, filter_action, joint_torque, track_step
 
-DT = 0.02
-PHYSICS_DT = 0.001
+from .timing import DT, DEFAULT_PHYSICS_HZ, physics_substeps
+
+PHYSICS_DT = 1.0 / DEFAULT_PHYSICS_HZ
 GEOMS = source_geometry()
 NAMES = [g.get("name") for _, g in GEOMS]
 PADS = [[i for i, (b,g) in enumerate(GEOMS) if b == t and g.get("class") == "track_pad"]
@@ -24,7 +26,11 @@ def rotation(q):
 
 
 class SnakeSim:
-    def __init__(self, corridor, num_envs=16, device="cuda:0", nconmax=256, njmax=1024):
+    def __init__(self, corridor, num_envs=16, device="cuda:0", nconmax=256, njmax=1024,
+                 physics_hz=DEFAULT_PHYSICS_HZ):
+        self.substeps = physics_substeps(physics_hz)
+        self.physics_hz = physics_hz
+        self.physics_dt = 1.0 / physics_hz
         import newton
         import warp as wp
         import mujoco_warp as mjw
@@ -37,7 +43,7 @@ class SnakeSim:
         self.corridor = corridor
         self.temp = tempfile.TemporaryDirectory()
         scene = Path(self.temp.name)/"corridor.xml"
-        write_scene(corridor, scene)
+        write_scene(corridor, scene, physics_hz=physics_hz)
         self.scene_path = scene
         builder = newton.ModelBuilder()
         newton.solvers.SolverMuJoCo.register_custom_attributes(builder)
@@ -88,6 +94,10 @@ class SnakeSim:
         self.contact_range = torch.arange(self.d.naconmax, device=device)
         self.glookup = torch.full((num_envs,self.solver.mj_model.ngeom),-1,device=device,dtype=torch.long)
         self.glookup[self.world,self.gids] = torch.arange(len(NAMES),device=device)
+        self.wall_lookup = self.tensor(
+            wall_geometry_mask(mapping, self.model.shape_label, len(corridor.walls)),
+            torch.bool
+        )
         self.contact_ids = wp.array(np.arange(self.d.naconmax,dtype=np.int32),device=device)
         self.contact_wrench = wp.zeros(self.d.naconmax,dtype=wp.spatial_vector,device=device)
         self.initial_q = self.view(self.model.joint_q).clone()
@@ -96,6 +106,7 @@ class SnakeSim:
         self.integral = torch.zeros((num_envs,4),device=device)
         self.action = torch.zeros((num_envs,6),device=device)
         self.load = torch.zeros((num_envs,len(NAMES),3),device=device)
+        self.wall_force = torch.zeros(num_envs, device=device)
         self.scale = self.tensor(SCALE)
         self.steps = torch.zeros(num_envs,dtype=torch.long,device=device)
         self.reset()
@@ -140,6 +151,7 @@ class SnakeSim:
             self.integral[indices] = 0
             self.action[indices] = 0
             self.load[indices] = 0
+            self.wall_force[indices] = 0
             self.steps[indices] = 0
             if hasattr(self.d,"qacc_warmstart"):
                 self.view(self.d.qacc_warmstart)[indices] = 0
@@ -159,35 +171,50 @@ class SnakeSim:
     def forces(self):
         self.mjw.contact_force(self.m,self.d,self.contact_ids,True,self.contact_wrench)
         c = self.d.contact
-        worlds = self.view(c.worldid).long().clamp(0,self.n-1)
+        world_ids = self.view(c.worldid).long()
+        worlds = world_ids.clamp(0, self.n - 1)
         geoms = self.view(c.geom).long()
         valid = self.contact_range < self.view(self.d.nacon).reshape(-1)[0]
         force = self.view(self.contact_wrench)[:,:3]
+        geom_valid = (geoms >= 0) & (geoms < self.glookup.shape[1])
+        safe_geoms = geoms.clamp(0, self.glookup.shape[1] - 1)
+        labels = self.glookup[worlds[:, None], safe_geoms]
+        robot = geom_valid & (labels >= 0)
+        walls = geom_valid & self.wall_lookup[worlds[:, None], safe_geoms]
+        valid = valid & (world_ids >= 0) & (world_ids < self.n)
+        wall_pair = robot_wall_pairs(robot, walls, valid)
+        # Sum individual force magnitudes before aggregating by world. Forces
+        # from opposing walls cannot cancel; neither floors nor obstacles count.
+        wall_magnitude = torch.linalg.vector_norm(
+            torch.where(wall_pair[:, None], force, 0.0), dim=-1
+        )
+        wall_total = torch.zeros_like(self.wall_force)
+        wall_total.index_add_(0, worlds, wall_magnitude)
         out = torch.zeros_like(self.load).reshape(-1,3)
         for k,sign in ((0,-1),(1,1)):
-            gi = geoms[:,k]
-            label = self.glookup[worlds,gi.clamp(0,self.glookup.shape[1]-1)]
-            mask = valid & (gi>=0) & (label>=0)
+            label = labels[:, k]
+            mask = valid & robot[:, k]
             index = worlds*len(NAMES)+label.clamp_min(0)
             out.index_add_(0,index,torch.where(mask[:,None],sign*force,0.0))
-        return out.reshape_as(self.load)
+        return out.reshape_as(self.load), wall_total
 
     @torch.no_grad()
     def step(self, action):
         self.action = filter_action(torch, self.action, action)
         target = self.action*self.scale
         total = torch.zeros_like(self.load)
+        wall_total = torch.zeros_like(self.wall_force)
         with self.stream():
             desired = target[:, [0, 5]]
             sv = self.view(self.m.geom_surfacevel)
             joint_f = self.view(self.control.joint_f)
             qa, qb = self.view(self.a.joint_q), self.view(self.b.joint_q)
             da, db = self.view(self.a.joint_qd), self.view(self.b.joint_qd)
-            for _ in range(round(DT/PHYSICS_DT)):
+            for _ in range(self.substeps):
                 q = qa[self.qidx]
                 dq = da[self.didx]
                 torque, self.integral = joint_torque(
-                    torch, target[:, 1:5], q, dq, self.integral, PHYSICS_DT
+                    torch, target[:, 1:5], q, dq, self.integral, self.physics_dt
                 )
                 joint_f[self.didx] = torque
                 # Local +X of each pad follows the belt around both arcs.
@@ -198,7 +225,7 @@ class SnakeSim:
                     projected = self.load.index_select(1, self.flat_pads) * tangent
                     load = TRACK_RADIUS * projected.reshape(self.n, 2, self.pads_per_track, 3).sum((2, 3))
                     self.omega, _ = track_step(
-                        torch, desired, self.omega, load, PHYSICS_DT
+                        torch, desired, self.omega, load, self.physics_dt
                     )
                     belt_velocity = (TRACK_RADIUS * self.omega[:, :, None]).expand(
                         -1, -1, self.pads_per_track
@@ -209,14 +236,16 @@ class SnakeSim:
                         tangent = axes[self.world, gids, :, 0]
                         load = TRACK_RADIUS * (self.load.index_select(1, pads) * tangent).sum((1, 2))
                         self.omega[:, k], _ = track_step(
-                            torch, desired[:, k], self.omega[:, k], load, PHYSICS_DT
+                            torch, desired[:, k], self.omega[:, k], load, self.physics_dt
                         )
                         sv[self.world, gids, 0] = TRACK_RADIUS * self.omega[:, k, None]
-                self.solver.step(self.a,self.b,self.control,None,PHYSICS_DT)
+                self.solver.step(self.a,self.b,self.control,None,self.physics_dt)
                 self.a,self.b = self.b,self.a
                 qa, qb = qb, qa
                 da, db = db, da
-                self.load = self.forces()
+                self.load, wall_force = self.forces()
                 total += self.load
+                wall_total += wall_force
         self.steps += 1
-        return self.state(), total/round(DT/PHYSICS_DT)
+        self.wall_force = wall_total / self.substeps
+        return self.state(), total / self.substeps

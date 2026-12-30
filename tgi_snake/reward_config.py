@@ -2,7 +2,9 @@
 from dataclasses import asdict, dataclass
 import math
 
-REWARD_VERSION = "corridor_v2"
+REWARD_VERSION = "corridor_v3_wall_force"
+WALL_LABEL_SCALE = 100.0
+WALL_LOSS_WEIGHT = 0.25
 
 
 @dataclass(frozen=True)
@@ -12,6 +14,10 @@ class RewardConfig:
     failure: float = 8.0
     time: float = 0.015
     wall: float = 1.8
+    wall_force: float = 0.12
+    wall_force_deadband: float = 5.0
+    wall_force_scale: float = 100.0
+    wall_force_max_cost: float = 3.0
     action: float = 0.01
     smoothness: float = 0.015
     track_roll: float = 0.03

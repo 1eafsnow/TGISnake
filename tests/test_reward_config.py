@@ -67,13 +67,18 @@ class RewardConfigTests(unittest.TestCase):
         force = torch.zeros(2, CONTACT, 3)
         force[1, geometry.nontrack_indices[0], 2] = 100.0
         force.requires_grad_()
-        result = reward(state, nxt, action, terrain, geometry, force)
+        result = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.zeros(2))
         self.assertEqual(float(result.collision_cost[0]), 0.0)
         self.assertGreater(float(result.collision_cost[1]), 0.0)
         self.assertTrue(torch.isfinite(result.value).all())
         result.value.sum().backward()
         self.assertTrue(torch.isfinite(nxt.grad).all())
         self.assertTrue(torch.isfinite(force.grad).all())
+        with torch.no_grad():
+            no_wall = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.zeros(2))
+            hit_wall = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.full((2,), 105.0))
+            torch.testing.assert_close(no_wall.value - hit_wall.value, torch.full((2,), 0.12))
+
 
 
 if __name__ == "__main__":

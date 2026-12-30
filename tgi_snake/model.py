@@ -2,6 +2,7 @@
 from pathlib import Path
 import xml.etree.ElementTree as ET
 import numpy as np
+from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "description/mjcf/snake_robot_tracks.xml"
@@ -21,8 +22,10 @@ def source_geometry():
     return geoms
 
 
-def write_scene(corridor, path):
+def write_scene(corridor, path, physics_hz=DEFAULT_PHYSICS_HZ):
+    physics_substeps(physics_hz)
     xml = ET.parse(SOURCE).getroot()
+    xml.find("option").set("timestep", format(1.0 / physics_hz, ".12g"))
     for mesh in xml.findall("./asset/mesh"):
         mesh.set("file", str((SOURCE.parent / mesh.get("file")).resolve()))
     # Surface speed is assigned at runtime per GPU world, not by the importer.

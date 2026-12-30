@@ -13,6 +13,7 @@ from .learning import Actor, Geometry, Terrain, observe, reward
 from .sim import DT, SnakeSim
 from .terrain import Corridor, episode_seed
 from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
+from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
 
 def summarize(rows):
@@ -74,6 +75,7 @@ def main():
     p.add_argument("--stall_seconds", type=float, default=None)
     p.add_argument("--stall_distance", type=float, default=None)
     p.add_argument("--episode_steps", type=int, default=None)
+    p.add_argument("--physics_hz", type=int, default=None, help="Default: checkpoint frequency or 1000")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--fps", type=float, default=15)
@@ -91,6 +93,12 @@ def main():
         raise ValueError("Checkpoint controller differs; use a checkpoint with matching controls.")
     require_observation_version(checkpoint)
     train_cfg = checkpoint.get("args", {})
+    if args.physics_hz is None:
+        args.physics_hz = int(train_cfg.get("physics_hz", DEFAULT_PHYSICS_HZ))
+    try:
+        physics_substeps(args.physics_hz)
+    except ValueError as error:
+        p.error(str(error))
     saved_rewards = checkpoint.get("reward_config", {})
     if args.terrain_mode is None:
         args.terrain_mode = train_cfg.get("terrain_mode", "obstacles" if train_cfg.get("obstacles", 12) else "corridor")
@@ -136,7 +144,7 @@ def main():
             terrain = Terrain(corridor).to(args.device)
             print(f"episode={episode+1}/{args.episodes} seed={seed} "
                   f"length={corridor.length:.2f}m", flush=True)
-            sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax)
+            sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax, physics_hz=args.physics_hz)
             try:
                 s = sim.state()
                 stall_ref, _ = terrain.project(s[:, :2])
@@ -144,6 +152,9 @@ def main():
                 progress = max_progress = float(stall_ref[0])
                 total = corridor.goal_station - 1.15
                 result = "timeout"
+                wall_force_sum = 0.0
+                wall_force_peak = 0.0
+                wall_force_samples = 0
                 elapsed = 0.0
                 terminal_state = s[0].cpu().numpy()
                 if viewer:
@@ -176,17 +187,24 @@ def main():
                         if not torch.isfinite(nxt).all():
                             result = "nonfinite"
                             break
-                        outcome = reward(s, nxt, a, terrain, geometry, force, config)
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config, wall_force=sim.wall_force)
                         stall_ref, stall_age, stuck = advance_stall(
                             torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
                         )
                         s = nxt
                         # Transfer the progress and terminal diagnostics once.
-                        progress, success, base_fall, track_fall, outside, stalled = torch.stack((
+                        progress, success, base_fall, track_fall, outside, stalled, wall_force = torch.stack((
                             outcome.progress[0], outcome.success[0], outcome.base_fall[0],
-                            outcome.track_fall[0], outcome.outside[0], stuck[0],
+                            outcome.track_fall[0], outcome.outside[0], stuck[0], sim.wall_force[0],
                         )).tolist()
                         max_progress = max(max_progress, progress)
+                        if np.isfinite(wall_force):
+                            wall_force_sum += wall_force
+                            wall_force_peak = max(wall_force_peak, wall_force)
+                            wall_force_samples += 1
+                        else:
+                            result = "nonfinite"
+                            break
                         if success or base_fall or track_fall or outside or stalled:
                             result = ("success" if success else "fall" if base_fall else
                                       "track_fall" if track_fall else "outside" if outside else "stuck")
@@ -207,6 +225,8 @@ def main():
                     "episode": episode+1, "seed": seed, "result": result,
                     "seconds": elapsed, "steps": step, "corridor_length_m": corridor.length,
                     "bends": len(corridor.headings)-1,
+                    "wall_force_mean_n": wall_force_sum / max(1, wall_force_samples),
+                    "wall_force_peak_n": wall_force_peak,
                     "final_progress_fraction": float(np.clip((progress-1.15)/total, 0, 1)),
                     "max_progress_fraction": float(np.clip((max_progress-1.15)/total, 0, 1)),
                 }

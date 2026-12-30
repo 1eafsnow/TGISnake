@@ -9,7 +9,7 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig
+from .reward_config import RewardConfig, WALL_LABEL_SCALE
 from typing import NamedTuple
 import math
 from .scan_config import OBS, scan_grid
@@ -211,6 +211,11 @@ class WorldModel(nn.Module):
         self.dynamics = mlp(256+CONTACT*3, STATE-6)
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
+        # Separate supervised scalar: total robot-wall contact-force magnitude.
+        # Do not change the original dynamics head or the policy observation.
+        self.wall_contact = nn.Linear(256, 1)
+        nn.init.zeros_(self.wall_contact.weight)
+        nn.init.zeros_(self.wall_contact.bias)
 
     def forward(self,s,a,terrain,geometry, observation=None):
         xyz = geometry.positions(s)
@@ -230,7 +235,8 @@ class WorldModel(nn.Module):
         # Filtered actions are exactly known, not learned.
         filtered = filter_action(torch, s[:, 28:34], a)
         nxt = torch.cat((nxt[:,:26],nxt[:,26:28].clamp(-TRACK_SPEED_LIMIT,TRACK_SPEED_LIMIT),filtered,nxt[:,34:].clamp(-1.0,1.0)),1)
-        return nxt,force
+        wall_force = self.wall_contact(x).squeeze(-1) * WALL_LABEL_SCALE
+        return nxt, force, wall_force
 
 
 class RewardResult(NamedTuple):
@@ -245,6 +251,7 @@ class RewardResult(NamedTuple):
     collision_cost: torch.Tensor
     effort_cost: torch.Tensor
     slip_cost: torch.Tensor
+    wall_force_cost: torch.Tensor
 
 
 def track_roll_cost(rotations, threshold_degrees):
@@ -260,7 +267,7 @@ def track_roll_cost(rotations, threshold_degrees):
     return cost, fallen
 
 
-def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, wall_force):
     """Same differentiable reward for measured and predicted contact forces."""
     old_points = geometry.positions(s)
     points, body_r, geom_r = geometry.kinematics(nxt)
@@ -270,6 +277,8 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
     end = torch.linalg.norm(nxt[:, :2] - terrain.goal, dim=-1)
     success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
     wall = (lateral[:, 2:] - 0.46).clamp_min(0).mean(-1)
+    wall_force_cost = ((wall_force - config.wall_force_deadband).clamp_min(0)
+                       / config.wall_force_scale).clamp_max(config.wall_force_max_cost)
     base_fall = (nxt[:, 11] < 0.25) | (nxt[:, 2] < 0.035) | (nxt[:, 2] > 1.2)
     roll, track_fall = track_roll_cost(body_r[:, geometry.track_bodies], config.track_fall_degrees)
     outside = dist > 0.7
@@ -304,10 +313,11 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
             .square().clamp_max(4.0) * contact_weight).sum(-1) / contact_weight.sum(-1).clamp_min(1.0)
 
     value = (config.progress * (p1 - p0) - config.time - config.wall * wall
+             - config.wall_force * wall_force_cost
              - config.action * a.square().mean(-1)
              - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
              - config.track_roll * roll - config.nontrack_contact * collision
              - config.joint_effort * effort - config.belt_slip * slip
              + config.success * success.float() - config.failure * failure.float())
     return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        roll, collision, effort, slip)
+                        roll, collision, effort, slip, wall_force_cost)
