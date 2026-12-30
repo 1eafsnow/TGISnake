@@ -1,8 +1,9 @@
 """AME2-style goal reward and consecutive floor-contact termination."""
 from dataclasses import asdict, dataclass
 import math
+from .control import Q_TARGET_LIMIT
 
-REWARD_VERSION = "ame2_goal_floor_contact_v8"
+REWARD_VERSION = "ame2_goal_shell_impact_joint90_v9"
 
 
 @dataclass(frozen=True)
@@ -21,7 +22,7 @@ class RewardConfig:
     impact: float = 2.0
     impact_threshold: float = 150.0
     joint_limit: float = 100.0
-    joint_limit_threshold: float = 2.95
+    joint_limit_threshold: float = Q_TARGET_LIMIT
     unsafe: float = 500.0
     fall_seconds: float = 10.0
     ground_contact_threshold: float = 0.0
@@ -65,3 +66,12 @@ def goal_scores(xp, distance, face, head, speed, moving_cos, angular_sq, up, rem
     move = near + (1.0 - near) * moving
     stand = near * xp.exp(-2.0 * speed ** 2 - 0.15 * angular_sq - 0.25 * (1.0 - up) ** 2)
     return pos, heading, move, stand, (1.0 - near) * face
+
+
+def impact_cost(xp, shell_force_magnitude, config):
+    """Only collision shell forces are supplied, never pad forces."""
+    return xp.clip(shell_force_magnitude - config.impact_threshold, 0.0, None).sum(-1) / 100.0
+
+
+def joint_limit_cost(xp, joint_angles, config):
+    return (xp.clip(xp.abs(joint_angles) - config.joint_limit_threshold, 0.0, None) ** 2).sum(-1)

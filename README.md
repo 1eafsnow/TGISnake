@@ -79,7 +79,7 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 --arena_size、--goal_min_distance、--goal_max_distance 可调整开放地形和目标距离。保留旧模式 --terrain_mode obstacles（曲折通道+障碍）和 --terrain_mode corridor（曲折通道无障碍）。
 验证默认继承 checkpoint 中保存的地图参数（可通过 --arena_size 24 --goal_min_distance 3 --goal_max_distance 10 --obstacles 20 覆盖）。目标距离奖励与成功判定仍使用真实距离；Actor 的目标局部坐标保留 5 m 范数限幅，远处仍保留方向。开放地形还为每张地图独立生成目标最终朝向，追加朝向和触地计时观测，因此 v7 及更早 checkpoint 不兼容，必须重新训练。
 
-### 奖励与终止（ame2_goal_floor_contact_v8）
+### 奖励与终止（ame2_goal_shell_impact_joint90_v9）
 
 完整采用用户提供的 AME2 风格目标奖励。所有权重乘以控制周期 DT=0.02 s；目标距离和指定最终朝向奖励分别只在回合最后 4 s、2 s 生效。0.5 m 目标半径内不立即结束，截止时在目标区内且没有危险状态即成功。没有原先的每步进度奖励、独立成功奖励、低重心/俯仰、履带打滑、非履带碰撞专项及 20 秒停滞终止。
 
@@ -95,9 +95,11 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 | 滤波动作变化平方和 | -0.1 | 全部六电机 |
 | 机械功率 | -0.002 | 六电机估算的绝对力矩×角速度之和 |
 | 四关节角速度平方和 | -0.002 | 关节稳定 |
-| 接触冲击 | -2 | 所有几何体净接触力模长超过 150 N 的部分之和 / 100 |
-| 关节极限 | -100 | 按参考公式保留超过 2.95 rad 的部分平方；当前 ±90° 机械限位使其通常不生效 |
+| 接触冲击 | -2 | 仅五个 collision 外壳净接触力模长超过 150 N 的部分之和 / 100；所有 pad 接触均豁免 |
+| 关节极限 | -100 | 实体关节角度绝对值超过 π/2 rad（90°）的部分平方和；软限位微小越界也计入 |
 | 危险状态 | -500 | 越界、异常高度或持续碰撞体触地超时 |
+
+v8 checkpoint 的控制和观察结构与 v9 相同，支持继续训练。验证和测试自动使用当前 90° 奖励阈值，旧 checkpoint 内的 2.95 rad 不再覆盖它。
 
 机械功率项使用现有 Newton 串级 PI 与履带速度 P 控制器的末步估算力矩，不使用参考 MuJoCo 脚本不同的控制增益。
 

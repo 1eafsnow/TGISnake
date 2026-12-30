@@ -123,7 +123,8 @@ def main():
         args.fall_seconds = float(saved_rewards.get("fall_seconds", RewardConfig().fall_seconds))
     if not math.isfinite(args.fall_seconds) or args.fall_seconds <= 0:
         p.error("Fall timeout must be finite and positive")
-    config = RewardConfig(**{**saved_rewards, "fall_seconds": args.fall_seconds})
+    config = RewardConfig(**{**saved_rewards, "fall_seconds": args.fall_seconds,
+                             "joint_limit_threshold": RewardConfig().joint_limit_threshold})
     fall_limit = config.fall_limit(DT)
     if args.episode_steps is None:
         args.episode_steps = int(train_cfg.get("episode_steps", 3500))

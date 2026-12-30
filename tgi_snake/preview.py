@@ -160,7 +160,8 @@ def main():
     info = server.gui.add_markdown("等待运行")
     diagnostics = server.gui.add_markdown("等待惩罚诊断")
     mode_name = "checkpoint 策略" if actor is not None else "固定前进" if args.fixed_action else "平滑随机"
-    config = RewardConfig(**{**saved_rewards, "fall_seconds": args.fall_seconds})
+    config = RewardConfig(**{**saved_rewards, "fall_seconds": args.fall_seconds,
+                             "joint_limit_threshold": RewardConfig().joint_limit_threshold})
     fall_limit = config.fall_limit(DT)
     shells = list(shell_handles)
     shell_indices = torch.tensor([i for i, (_, g) in enumerate(source_geometry())

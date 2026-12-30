@@ -9,8 +9,8 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, TRACK_KP, TRACK_TORQUE_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig, advance_contact, goal_scores
-from .floor_contact import GROUND_GROUPS
+from .reward_config import RewardConfig, advance_contact, goal_scores, impact_cost, joint_limit_cost
+from .floor_contact import GROUND_GROUPS, SHELL_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
 import xml.etree.ElementTree as ET
@@ -135,14 +135,14 @@ class Geometry(nn.Module):
         pad_axes = []
         pad_indices = []
         pad_belts = []
-        nontrack = []
+        shell_indices = []
         for i, (b, g) in enumerate(GEOMS):
             if g.get("class") == "track_pad":
                 pad_indices.append(i)
                 pad_belts.append(0 if b == "front_track" else 1)
                 pad_axes.append(np.array(quat_matrix(attr(g, "quat", "1 0 0 0")))[:, 0])
-            elif g.get("name") != "base_link_pad":
-                nontrack.append(i)
+            if g.get("name") in SHELL_GROUPS:
+                shell_indices.append(i)
             pos = np.asarray(attr(g,"pos","0 0 0"))
             if g.get("fromto"):
                 pos = np.asarray(attr(g,"fromto","")).reshape(2,3).mean(0)
@@ -155,7 +155,9 @@ class Geometry(nn.Module):
         reg("pad_axes", pad_axes)
         self.register_buffer("pad_indices", torch.tensor(pad_indices, dtype=torch.long))
         self.register_buffer("pad_belts", torch.tensor(pad_belts, dtype=torch.long))
-        self.register_buffer("nontrack_indices", torch.tensor(nontrack, dtype=torch.long))
+        if len(shell_indices) != len(SHELL_GROUPS):
+            raise RuntimeError("Expected all five collision shells in the geometry table")
+        self.register_buffer("shell_indices", torch.tensor(shell_indices, dtype=torch.long))
         self.register_buffer("track_bodies", torch.tensor(
             [BODIES.index("front_track"), BODIES.index("back_track")], dtype=torch.long
         ))
@@ -347,8 +349,9 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
     belt_torque = (TRACK_KP * (belt_target - omega)).clamp(-TRACK_TORQUE_LIMIT, TRACK_TORQUE_LIMIT)
     belt_torque = torch.where(belt_target != 0.0, belt_torque, 0.0)
     power = (torque * dq).abs().sum(-1) + (belt_torque * omega).abs().sum(-1)
-    impact = torch.relu(torch.linalg.vector_norm(force, dim=-1) - config.impact_threshold).sum(-1) / 100
-    joint_limit = torch.relu(q.abs() - config.joint_limit_threshold).square().sum(-1)
+    shell_magnitude = torch.linalg.vector_norm(force[:, geometry.shell_indices], dim=-1)
+    impact = impact_cost(torch, shell_magnitude, config)
+    joint_limit = joint_limit_cost(torch, q, config)
     lateral_cost = local_v[:, 1].square()
     roll_cost = local_w[:, 0].square()
     joint_velocity_cost = dq.square().sum(-1)

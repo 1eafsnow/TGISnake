@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from tgi_snake.reward_config import RewardConfig, advance_contact, goal_scores, obstacle_count
+from tgi_snake.reward_config import RewardConfig, advance_contact, goal_scores, obstacle_count, impact_cost, joint_limit_cost
 from tgi_snake.terrain import Corridor, OpenTerrain
 
 try:
@@ -64,6 +64,15 @@ class RewardConfigTests(unittest.TestCase):
         self.assertGreater(stand[0], 0.99)
         self.assertEqual(config.roll_velocity, 0.1)
 
+    def test_impact_threshold_and_joint_limit(self):
+        config = RewardConfig()
+        self.assertAlmostEqual(config.joint_limit_threshold, np.pi / 2)
+        magnitude = np.array([[150., 0., 20.], [200., 150., 250.]])
+        np.testing.assert_allclose(impact_cost(np, magnitude, config), [0., 1.5])
+        q = np.deg2rad([[90., -90., 0., 89.], [91., -92., 90., 0.]])
+        np.testing.assert_allclose(joint_limit_cost(np, q, config),
+                                   [0., np.deg2rad(1.) ** 2 + np.deg2rad(2.) ** 2], atol=1e-12)
+
     def test_goal_heading_seeded(self):
         a = OpenTerrain(7, 0)
         b = OpenTerrain(7, 0)
@@ -114,6 +123,32 @@ class RewardConfigTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(result.value).all())
 
     @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_pad_impacts_excluded_and_joint_limit(self):
+        from tgi_snake.learning import CONTACT, Geometry, Terrain, reward, STATE
+        from tgi_snake.sim import GEOMS
+        from tgi_snake.floor_contact import SHELL_GROUPS
+        terrain, geometry = Terrain(OpenTerrain(7, 0)), Geometry()
+        names = [geom.get("name") for _, geom in GEOMS]
+        self.assertEqual({names[i] for i in geometry.shell_indices.tolist()}, set(SHELL_GROUPS))
+        s = torch.zeros(4, STATE)
+        s[:, 2] = 0.3
+        s[:, 3:12] = torch.eye(3).flatten()
+        nxt = s.clone()
+        nxt[2, 18:22] = torch.deg2rad(torch.tensor([90., -90., 90., -90.]))
+        nxt[3, 18:22] = torch.deg2rad(torch.tensor([91., -92., 90., 0.]))
+        force = torch.zeros(4, CONTACT, 3)
+        force[0, geometry.pad_indices, 2] = 1200.
+        force[0, names.index("base_link_pad"), 2] = 1200.
+        force[1, geometry.shell_indices[0], 2] = 200.
+        result = reward(s, nxt, torch.zeros(4, 6), terrain, geometry, force,
+                        ground_force=torch.zeros(4, 3), contact_age=torch.zeros(4, dtype=torch.long),
+                        remaining_seconds=torch.full((4,), 3.))
+        self.assertAlmostEqual(float(result.impact[0]), 0.)
+        self.assertAlmostEqual(float(result.impact[1]), 0.5)
+        self.assertAlmostEqual(float(result.joint_limit[2]), 0.)
+        self.assertAlmostEqual(float(result.joint_limit[3]), np.deg2rad(1.) ** 2 + np.deg2rad(2.) ** 2, places=7)
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
     def test_reference_reward_backprop(self):
         from tgi_snake.learning import CONTACT, Geometry, Terrain, reward, STATE
         terrain, geometry = Terrain(OpenTerrain(7, 0)), Geometry()
@@ -122,7 +157,7 @@ class RewardConfigTests(unittest.TestCase):
         s[:, 3:12] = torch.eye(3).flatten()
         nxt = s.clone().requires_grad_()
         force = torch.zeros(2, CONTACT, 3)
-        force[1, 0, 2] = 200.
+        force[1, geometry.shell_indices[0], 2] = 200.
         force.requires_grad_()
         result = reward(s, nxt, torch.zeros(2, 6), terrain, geometry, force,
                         ground_force=torch.zeros(2, 3),
