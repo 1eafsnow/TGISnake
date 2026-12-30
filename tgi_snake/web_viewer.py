@@ -13,8 +13,18 @@ def translate_camera(camera, delta):
     camera.look_at = look_at + delta
 
 
+
+def add_goal_marker(scene, xy, radius=0.5):
+    theta = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    vertices = np.vstack(([0, 0, 0], np.column_stack((radius * np.cos(theta),
+                        radius * np.sin(theta), np.zeros_like(theta)))))
+    faces = np.array([[0, i + 1, (i + 1) % 64 + 1] for i in range(64)], dtype=np.int32)
+    return scene.add_mesh_simple("/goal", vertices=vertices, faces=faces,
+                                 position=(*xy, 0.008), color=(50, 150, 255))
+
+
 class ValidationViewer:
-    def __init__(self, host, port, hide_scan=False, scan_point_size=0.045):
+    def __init__(self, host, port, hide_scan=False, scan_point_size=0.025):
         import viser
         import trimesh
         self.server = viser.ViserServer(host=host, port=port)
@@ -100,8 +110,7 @@ class ValidationViewer:
         self.terrain = terrain
         self.geometry = geometry
         self.scan.cloud.visible = False
-        low = corridor.points.min(axis=0)
-        high = corridor.points.max(axis=0)
+        low, high = corridor.bounds
         center = (low + high)/2
         size = high-low+4
         self.map_handles.append(self.server.scene.add_grid(
@@ -120,6 +129,9 @@ class ValidationViewer:
             ("start", corridor.spawn, (60, 200, 100)),
             ("goal", corridor.goal, (50, 150, 255))
         ):
+            if corridor.is_open and name == "goal":
+                self.map_handles.append(add_goal_marker(self.server.scene, xy))
+                continue
             self.map_handles.append(self.server.scene.add_box(
                 "/" + name, dimensions=(0.15, 0.75, 0.012),
                 position=(*xy, 0.006), color=color

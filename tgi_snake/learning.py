@@ -9,7 +9,7 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig, WALL_LABEL_SCALE
+from .reward_config import RewardConfig
 from typing import NamedTuple
 import math
 from .scan_config import OBS, scan_grid
@@ -56,6 +56,9 @@ class Terrain(nn.Module):
         self.register_buffer("stations",torch.tensor(corridor.stations,dtype=torch.float32))
         self.register_buffer("goal",torch.tensor(corridor.goal,dtype=torch.float32))
         self.goal_station = corridor.goal_station
+        self.progress_start = corridor.progress_start
+        self.is_open = corridor.is_open
+        self.register_buffer("arena_bounds", torch.tensor(np.array(corridor.bounds), dtype=torch.float32))
         # Merge only consecutive straight centerline chords. Arc vertices stay
         # intact, so nearest-segment geometry and arc-length interpolation agree.
         keep = np.ones(len(corridor.points), dtype=bool)
@@ -78,6 +81,9 @@ class Terrain(nn.Module):
         return h.reshape(xy.shape[:-1])
 
     def project(self,xy):
+        if self.is_open:
+            distance = torch.sqrt((xy - self.goal).square().sum(-1) + 1e-8)
+            return self.goal_station - distance, distance
         d = self.project_delta
         v = xy[..., None, :] - self.project_start
         t = ((v * d).sum(-1) * self.project_inv_len2).clamp(0, 1)
@@ -88,6 +94,8 @@ class Terrain(nn.Module):
         return station, minimum.clamp_min(1e-8).sqrt()
 
     def lookahead(self, xy, station=None):
+        if self.is_open:
+            return self.goal.expand_as(xy)
         if station is None:
             station, _ = self.project(xy)
         target = (station+1.5).clamp(max=self.goal_station)
@@ -142,7 +150,7 @@ class Geometry(nn.Module):
         ))
         reg("scan", scan_grid())
 
-    def kinematics(self, s):
+    def kinematics(self, s, return_body_positions=False):
         p,r = s[:,:3],s[:,3:12].reshape(-1,3,3)
         ps,rs = [p],[r]
         for i,parent in enumerate(self.parents):
@@ -155,39 +163,52 @@ class Geometry(nn.Module):
         body_r = torch.stack(rs, 1)
         geom_r = body_r[:, self.geom_bodies]
         points = body_p[:, self.geom_bodies] + mv(geom_r, self.geom_points)
+        if return_body_positions:
+            return points, body_r, geom_r, body_p
         return points, body_r, geom_r
 
     def positions(self, s):
         return self.kinematics(s)[0]
 
 
-def terrain_scan(s, terrain, geometry):
-    """Shared actor terrain observation and debug viewer.
-
-    XY follows base yaw, not pitch/roll. Heights are exactly the terrain
-    values queried by the policy before subtracting the base height.
-    """
+def terrain_scan(s, terrain, geometry, relative=False):
+    """Two independently yaw-aligned grids; each follows its articulated track."""
+    _, body_r, _, body_p = geometry.kinematics(s, return_body_positions=True)
+    centers = body_p[:, geometry.track_bodies]
+    rotations = body_r[:, geometry.track_bodies]
+    axis = rotations[..., :2, 0]
+    # Near vertical, recover yaw from the track's lateral axis.
+    lateral_axis = rotations[..., :2, 1]
+    fallback = torch.stack((lateral_axis[..., 1], -lateral_axis[..., 0]), -1)
+    axis = F.normalize(torch.where(axis.norm(dim=-1, keepdim=True) > 0.05, axis, fallback), dim=-1)
+    lateral = torch.stack((-axis[..., 1], axis[..., 0]), -1)
+    xy = (centers[:, :, None, :2]
+          + geometry.scan[None, None, :, 0:1] * axis[:, :, None, :]
+          + geometry.scan[None, None, :, 1:2] * lateral[:, :, None, :])
+    height = terrain.query(xy)
+    if relative:
+        height = height - centers[:, :, None, 2]
     r = s[:, 3:12].reshape(-1, 3, 3)
     front = F.normalize(-r[:, :2, 0], dim=-1)
     side = torch.stack((-front[:, 1], front[:, 0]), -1)
-    xy = (s[:, None, :2]
-          - geometry.scan[None, :, 0:1] * front[:, None, :]
-          + geometry.scan[None, :, 1:2] * side[:, None, :])
-    return xy, terrain.query(xy), front, side
+    return xy.flatten(1, 2), height.flatten(1, 2), front, side
 
 
-def observe(s,terrain,geometry):
-    r = s[:,3:12].reshape(-1,3,3)
-    rt = r.transpose(-1,-2)
-    local = torch.cat((r[:,2,:],mv(rt,s[:,12:15]),mv(rt,s[:,15:18]),s[:,18:]),-1)
-    # 29 proprio dimensions: 9 base + 20 joint/belt/controller state.
-    _, sampled_height, front, side = terrain_scan(s, terrain, geometry)
-    height = sampled_height - s[:, 2:3]
-    progress,dist = terrain.project(s[:,:2])
-    delta = terrain.lookahead(s[:,:2], progress)-s[:,:2]
-    goal_features = torch.stack(((delta*front).sum(-1),(delta*side).sum(-1),
-                                  (terrain.goal_station-progress)/20,dist,s[:,2]),-1)
-    return torch.cat((local,height,goal_features),-1)
+def observe(s, terrain, geometry, remaining=None):
+    r = s[:, 3:12].reshape(-1, 3, 3)
+    rt = r.transpose(-1, -2)
+    local = torch.cat((r[:, 2, :], mv(rt, s[:, 12:15]), mv(rt, s[:, 15:18]), s[:, 18:]), -1)
+    _, height, front, side = terrain_scan(s, terrain, geometry, relative=True)
+    delta = terrain.lookahead(s[:, :2]) - s[:, :2]
+    distance = torch.sqrt(delta.square().sum(-1) + 1e-8)
+    unit = delta / distance[:, None]
+    clipped = unit * distance.clamp_max(5.0)[:, None]
+    if remaining is None:
+        remaining = torch.ones_like(distance)
+    goal_features = torch.stack(((clipped * front).sum(-1), (clipped * side).sum(-1),
+                                 (unit * side).sum(-1), (unit * front).sum(-1),
+                                 remaining.clamp(0, 1)), -1)
+    return torch.cat((local, height, goal_features), -1)
 
 
 def mlp(inp,out,width=256):
@@ -211,20 +232,14 @@ class WorldModel(nn.Module):
         self.dynamics = mlp(256+CONTACT*3, STATE-6)
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
-        # Separate supervised scalar: total robot-wall contact-force magnitude.
-        # Do not change the original dynamics head or the policy observation.
-        self.wall_contact = nn.Linear(256, 1)
-        nn.init.zeros_(self.wall_contact.weight)
-        nn.init.zeros_(self.wall_contact.bias)
-
-    def forward(self,s,a,terrain,geometry, observation=None):
+    def forward(self,s,a,terrain,geometry, observation=None, remaining=None):
         xyz = geometry.positions(s)
         h = terrain.query(xyz[...,:2])
         # Contact geometry uses terrain heights plus relative pad position.
         local = xyz-s[:,None,:3]
         geo = torch.stack((local[...,0],local[...,1],xyz[...,2]-h),-1)
         if observation is None:
-            observation = observe(s, terrain, geometry)
+            observation = observe(s, terrain, geometry, remaining)
         x = self.trunk(torch.cat((observation, a, geo.flatten(1)), -1))
         force = self.contact(x).reshape(-1,CONTACT,3)*50
         d = self.dynamics(torch.cat((x,force.flatten(1)/50),-1))
@@ -235,8 +250,7 @@ class WorldModel(nn.Module):
         # Filtered actions are exactly known, not learned.
         filtered = filter_action(torch, s[:, 28:34], a)
         nxt = torch.cat((nxt[:,:26],nxt[:,26:28].clamp(-TRACK_SPEED_LIMIT,TRACK_SPEED_LIMIT),filtered,nxt[:,34:].clamp(-1.0,1.0)),1)
-        wall_force = self.wall_contact(x).squeeze(-1) * WALL_LABEL_SCALE
-        return nxt, force, wall_force
+        return nxt, force
 
 
 class RewardResult(NamedTuple):
@@ -251,7 +265,6 @@ class RewardResult(NamedTuple):
     collision_cost: torch.Tensor
     effort_cost: torch.Tensor
     slip_cost: torch.Tensor
-    wall_force_cost: torch.Tensor
 
 
 def track_roll_cost(rotations, threshold_degrees):
@@ -267,21 +280,29 @@ def track_roll_cost(rotations, threshold_degrees):
     return cost, fallen
 
 
-def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, wall_force):
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
     """Same differentiable reward for measured and predicted contact forces."""
     old_points = geometry.positions(s)
     points, body_r, geom_r = geometry.kinematics(nxt)
-    station, lateral = terrain.project(torch.cat((s[:, None, :2], nxt[:, None, :2], points[..., :2]), 1))
+    station, lateral = terrain.project(torch.stack((s[:, :2], nxt[:, :2]), 1))
     p0, p1 = station[:, 0], station[:, 1]
     dist = lateral[:, 1]
-    end = torch.linalg.norm(nxt[:, :2] - terrain.goal, dim=-1)
-    success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
-    wall = (lateral[:, 2:] - 0.46).clamp_min(0).mean(-1)
-    wall_force_cost = ((wall_force - config.wall_force_deadband).clamp_min(0)
-                       / config.wall_force_scale).clamp_max(config.wall_force_max_cost)
+    delta = terrain.goal - nxt[:, :2]
+    end = torch.sqrt(delta.square().sum(-1) + 1e-8)
+    if terrain.is_open:
+        success = end <= config.goal_radius
+        outside = ((nxt[:, :2] < terrain.arena_bounds[0]) |
+                   (nxt[:, :2] > terrain.arena_bounds[1])).any(-1)
+        facing = F.normalize(-nxt[:, 3:12].reshape(-1, 3, 3)[:, :2, 0], dim=-1)
+        far = torch.sigmoid((end - config.goal_radius) / 0.05)
+        goal_bonus = DT * (config.goal_proximity / (1 + 0.25 * end.square())
+                           + config.goal_facing * far * (facing * delta / end[:, None]).sum(-1))
+    else:
+        success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
+        outside = dist > 0.7
+        goal_bonus = torch.zeros_like(end)
     base_fall = (nxt[:, 11] < 0.25) | (nxt[:, 2] < 0.035) | (nxt[:, 2] > 1.2)
     roll, track_fall = track_roll_cost(body_r[:, geometry.track_bodies], config.track_fall_degrees)
-    outside = dist > 0.7
     failure = base_fall | track_fall | outside
     success = success & ~failure
 
@@ -312,12 +333,11 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, wall_f
     slip = (((tangential + belt_velocity) / (TRACK_RADIUS * TRACK_SPEED_LIMIT))
             .square().clamp_max(4.0) * contact_weight).sum(-1) / contact_weight.sum(-1).clamp_min(1.0)
 
-    value = (config.progress * (p1 - p0) - config.time - config.wall * wall
-             - config.wall_force * wall_force_cost
+    value = (config.progress * (p1 - p0) - config.time + goal_bonus
              - config.action * a.square().mean(-1)
              - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
              - config.track_roll * roll - config.nontrack_contact * collision
              - config.joint_effort * effort - config.belt_slip * slip
              + config.success * success.float() - config.failure * failure.float())
     return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        roll, collision, effort, slip, wall_force_cost)
+                        roll, collision, effort, slip)

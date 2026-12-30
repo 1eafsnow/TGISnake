@@ -11,7 +11,7 @@ from .control import CONTROL_VERSION
 from .scan_config import observation_spec, require_observation_version
 from .learning import Actor, Geometry, Terrain, observe, reward
 from .sim import DT, SnakeSim
-from .terrain import Corridor, episode_seed
+from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
 from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
@@ -43,18 +43,19 @@ def save_report(path, args, rows):
 
 def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, state, rows, result=None):
     stats = summarize(rows)
-    total = corridor.goal_station-1.15
-    fraction = np.clip((progress-1.15)/total, 0, 1)
-    peak = np.clip((max_progress-1.15)/total, 0, 1)
+    total = corridor.goal_station-corridor.progress_start
+    fraction = np.clip((progress-corridor.progress_start)/total, 0, 1)
+    peak = np.clip((max_progress-corridor.progress_start)/total, 0, 1)
     result_text = {
         None: "运行中", "success": "成功", "timeout": "超时", "fall": "翻倒",
-        "outside": "离开通道", "track_fall": "履带侧翻", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
+        "outside": "离开训练区域", "track_fall": "履带侧翻", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
     }[result]
     return (
         f"**验证：** {episode+1}/{args.episodes} · {result_text}\n\n"
         f"**地图种子：** {seed} · 弯道 {len(corridor.headings)-1} 个\n\n"
         f"**时间：** {elapsed:.2f} / {args.episode_steps*DT:.2f} s\n\n"
         f"**当前进度：** {fraction:.1%} · 最远 {peak:.1%}\n\n"
+        f"**目标距离：** {np.linalg.norm(state[:2] - corridor.goal):.2f} m\n\n"
         f"**实际履带转速：** {state[26]:.2f}, {state[27]:.2f} rad/s\n\n"
         f"**成功率：** {stats['successes']}/{stats['completed']} "
         f"({stats['success_rate']:.1%})\n\n"
@@ -70,7 +71,7 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=1000003, help="Independent validation seed stream")
     p.add_argument("--episodes", type=int, default=20)
-    p.add_argument("--terrain_mode", choices=("obstacles", "corridor"), default=None)
+    add_terrain_arguments(p, default_mode=None, inherit=True)
     p.add_argument("--obstacles", type=int, default=None)
     p.add_argument("--stall_seconds", type=float, default=None)
     p.add_argument("--stall_distance", type=float, default=None)
@@ -80,7 +81,7 @@ def main():
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--fps", type=float, default=15)
     p.add_argument("--hide_scan", action="store_true")
-    p.add_argument("--scan_point_size", type=float, default=0.045)
+    p.add_argument("--scan_point_size", type=float, default=0.025)
     p.add_argument("--output", default="logs/validation/results.json")
     p.add_argument("--nconmax", type=int, default=256)
     p.add_argument("--njmax", type=int, default=1024)
@@ -104,12 +105,15 @@ def main():
         args.terrain_mode = train_cfg.get("terrain_mode", "obstacles" if train_cfg.get("obstacles", 12) else "corridor")
     if args.obstacles is None:
         saved_count = int(train_cfg.get("obstacles", 12))
-        args.obstacles = saved_count if saved_count > 0 or args.terrain_mode == "corridor" else 12
+        args.obstacles = saved_count
     if args.obstacles < 0:
         p.error("Obstacle count must be nonnegative")
     args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
-    if args.obstacles == 0:
+    if args.obstacles == 0 and args.terrain_mode == "obstacles":
         args.terrain_mode = "corridor"
+    for name, default in (("arena_size", 12.0), ("goal_min_distance", 3.0), ("goal_max_distance", 5.0)):
+        if getattr(args, name) is None:
+            setattr(args, name, train_cfg.get(name, default))
     if args.stall_seconds is None:
         args.stall_seconds = float(saved_rewards.get("stall_seconds", 10.0))
     if args.stall_distance is None:
@@ -140,7 +144,7 @@ def main():
     try:
         for episode in range(args.episodes):
             seed = episode_seed(args.seed, episode)
-            corridor = Corridor(seed, args.obstacles)
+            corridor = terrain_from_args(args, seed)
             terrain = Terrain(corridor).to(args.device)
             print(f"episode={episode+1}/{args.episodes} seed={seed} "
                   f"length={corridor.length:.2f}m", flush=True)
@@ -150,11 +154,8 @@ def main():
                 stall_ref, _ = terrain.project(s[:, :2])
                 stall_age = torch.zeros(1, dtype=torch.long, device=args.device)
                 progress = max_progress = float(stall_ref[0])
-                total = corridor.goal_station - 1.15
+                total = corridor.goal_station - corridor.progress_start
                 result = "timeout"
-                wall_force_sum = 0.0
-                wall_force_peak = 0.0
-                wall_force_samples = 0
                 elapsed = 0.0
                 terminal_state = s[0].cpu().numpy()
                 if viewer:
@@ -180,31 +181,24 @@ def main():
                             time.sleep(0.05)
                             deadline = time.monotonic()
                             continue
-                        a = actor(observe(s, terrain, geometry))
+                        a = actor(observe(s, terrain, geometry, torch.full_like(s[:, 0], 1 - step / args.episode_steps)))
                         nxt, force = sim.step(a)
                         step += 1
                         elapsed = step*DT
                         if not torch.isfinite(nxt).all():
                             result = "nonfinite"
                             break
-                        outcome = reward(s, nxt, a, terrain, geometry, force, config, wall_force=sim.wall_force)
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config)
                         stall_ref, stall_age, stuck = advance_stall(
                             torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
                         )
                         s = nxt
                         # Transfer the progress and terminal diagnostics once.
-                        progress, success, base_fall, track_fall, outside, stalled, wall_force = torch.stack((
+                        progress, success, base_fall, track_fall, outside, stalled = torch.stack((
                             outcome.progress[0], outcome.success[0], outcome.base_fall[0],
-                            outcome.track_fall[0], outcome.outside[0], stuck[0], sim.wall_force[0],
+                            outcome.track_fall[0], outcome.outside[0], stuck[0],
                         )).tolist()
                         max_progress = max(max_progress, progress)
-                        if np.isfinite(wall_force):
-                            wall_force_sum += wall_force
-                            wall_force_peak = max(wall_force_peak, wall_force)
-                            wall_force_samples += 1
-                        else:
-                            result = "nonfinite"
-                            break
                         if success or base_fall or track_fall or outside or stalled:
                             result = ("success" if success else "fall" if base_fall else
                                       "track_fall" if track_fall else "outside" if outside else "stuck")
@@ -225,10 +219,10 @@ def main():
                     "episode": episode+1, "seed": seed, "result": result,
                     "seconds": elapsed, "steps": step, "corridor_length_m": corridor.length,
                     "bends": len(corridor.headings)-1,
-                    "wall_force_mean_n": wall_force_sum / max(1, wall_force_samples),
-                    "wall_force_peak_n": wall_force_peak,
-                    "final_progress_fraction": float(np.clip((progress-1.15)/total, 0, 1)),
-                    "max_progress_fraction": float(np.clip((max_progress-1.15)/total, 0, 1)),
+                    "goal_distance_m": float(np.linalg.norm(terminal_state[:2] - corridor.goal)),
+                    "terrain_mode": args.terrain_mode,
+                    "final_progress_fraction": float(np.clip((progress-corridor.progress_start)/total, 0, 1)),
+                    "max_progress_fraction": float(np.clip((max_progress-corridor.progress_start)/total, 0, 1)),
                 }
                 rows.append(row)
                 save_report(output, args, rows)

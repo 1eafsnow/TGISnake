@@ -1,6 +1,6 @@
 """Presentation only: convert real TGI terrain samples into Viser point data."""
 import numpy as np
-from .scan_config import SCAN_COUNT, SCAN_FORWARD, SCAN_BACKWARD, SCAN_WIDTH, SCAN_SPACING
+from .scan_config import SCAN_COUNT, SCAN_LENGTH, SCAN_WIDTH, SCAN_SPACING
 
 SCAN_Z_OFFSET = 0.02
 GROUND_COLOR = (55, 215, 255)
@@ -24,7 +24,7 @@ def point_cloud_arrays(xy, height):
 
 class ScanCloud:
     """Shared Viser scan overlay, evaluated only when visible to a client."""
-    def __init__(self, server, hidden=False, point_size=0.045):
+    def __init__(self, server, hidden=False, point_size=0.025):
         self.server = server
         self.enabled = server.gui.add_checkbox("显示 TGI 地形扫描", initial_value=not hidden)
         self.cloud = server.scene.add_point_cloud(
@@ -34,8 +34,7 @@ class ScanCloud:
         )
         self.cloud.visible = False
         server.gui.add_markdown(
-            f"**TGI 地形扫描：** {SCAN_COUNT} 点 · 前 {SCAN_FORWARD:g} m / 后 "
-            f"{SCAN_BACKWARD:g} m / 宽 {SCAN_WIDTH:g} m · 间距 {SCAN_SPACING:g} m\n\n"
+            f"**TGI 地形扫描：** 两条履带共 {SCAN_COUNT} 点 · 每条 {SCAN_LENGTH:g} × {SCAN_WIDTH:g} m · 间距 {SCAN_SPACING:g} m\n\n"
             "青色：地面 · 黄色：低障碍 · 红色：高障碍/墙"
         )
 

@@ -3,15 +3,16 @@ import sys
 import argparse
 import json
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from tgi_snake.terrain import Corridor
+from tgi_snake.terrain import add_terrain_arguments, terrain_from_args
 from tgi_snake.model import write_scene,source_geometry
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    add_terrain_arguments(p)
     p.add_argument("--seed",type=int,default=42)
     p.add_argument("--obstacles",type=int,default=12)
-    p.add_argument("--output",default="corridor.xml")
+    p.add_argument("--output",default="terrain.xml")
     args = p.parse_args()
-    c = Corridor(args.seed,args.obstacles)
+    c = terrain_from_args(args, args.seed)
     write_scene(c,args.output)
-    print(json.dumps(dict(length=c.length,width=1.0,walls=len(c.walls),obstacles=len(c.obstacles),
+    print(json.dumps(dict(length=c.length,mode=args.terrain_mode, bounds=[x.tolist() for x in c.bounds], goal=c.goal.tolist(),walls=len(c.walls),obstacles=len(c.obstacles),
                           height=[b.height for b in c.obstacles],robot_contacts=len(source_geometry())),indent=2))

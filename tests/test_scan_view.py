@@ -1,6 +1,6 @@
 import unittest
 import numpy as np
-from tgi_snake.scan_config import (SCAN_COUNT, OBS, PROPRIO_DIM, scan_grid,
+from tgi_snake.scan_config import (SCAN_COUNT, SCAN_PER_TRACK, OBS, PROPRIO_DIM, scan_grid,
                                    observation_spec, require_observation_version)
 from tgi_snake.scan_view import (
     point_cloud_arrays, SCAN_Z_OFFSET, GROUND_COLOR, OBSTACLE_COLOR, HIGH_COLOR
@@ -24,19 +24,19 @@ class ScanViewTests(unittest.TestCase):
 
     def test_grid_extent_and_spacing(self):
         points = scan_grid()
-        self.assertEqual(points.shape, (396, 3))
-        self.assertEqual(OBS, 430)
+        self.assertEqual(points.shape, (493, 3))
+        self.assertEqual(OBS, 1020)
         x, y = np.unique(points[:, 0]), np.unique(points[:, 1])
-        self.assertEqual((len(x), len(y)), (36, 11))
-        np.testing.assert_allclose([x[0], x[-1], y[0], y[-1]], [-5, 2, -1, 1])
-        np.testing.assert_allclose(np.diff(x), 0.2, atol=1e-6)
-        np.testing.assert_allclose(np.diff(y), 0.2, atol=1e-6)
-        self.assertEqual(len(np.unique(points, axis=0)), SCAN_COUNT)
+        self.assertEqual((len(x), len(y)), (29, 17))
+        np.testing.assert_allclose([x[0], x[-1], y[0], y[-1]], [-0.7, 0.7, -0.4, 0.4])
+        np.testing.assert_allclose(np.diff(x), 0.05, atol=1e-6)
+        np.testing.assert_allclose(np.diff(y), 0.05, atol=1e-6)
+        self.assertEqual(len(np.unique(points, axis=0)), SCAN_PER_TRACK)
         self.assertTrue(np.any(np.all(points == 0, axis=1)))
 
     def test_observation_version(self):
         require_observation_version(observation_spec())
-        with self.assertRaisesRegex(ValueError, "396"):
+        with self.assertRaisesRegex(ValueError, "986"):
             require_observation_version({})
 
     def test_policy_uses_same_scan(self):
@@ -59,12 +59,20 @@ class ScanViewTests(unittest.TestCase):
         )
         xy, h, _, _ = terrain_scan(s, terrain, geometry)
         self.assertEqual(tuple(xy.shape), (1, SCAN_COUNT, 2))
-        # Identity rotation: the robot's front is negative local X.
-        torch.testing.assert_close(xy[0, :, 0], 1.0 + geometry.scan[:, 0])
-        torch.testing.assert_close(xy[0, :, 1], 2.0 - geometry.scan[:, 1])
-        obs = observe(s, terrain, geometry)
+        _, _, _, centers = geometry.kinematics(s, return_body_positions=True)
+        centers = centers[:, geometry.track_bodies]
+        torch.testing.assert_close(xy.reshape(1, 2, SCAN_PER_TRACK, 2).mean(2), centers[..., :2])
+        obs = observe(s, terrain, geometry, torch.tensor([0.5]))
         self.assertEqual(tuple(obs.shape), (1, OBS))
-        torch.testing.assert_close(obs[:, PROPRIO_DIM:PROPRIO_DIM+SCAN_COUNT], h - s[:, 2:3])
+        expected = (h.reshape(1, 2, SCAN_PER_TRACK) - centers[..., 2:3]).flatten(1)
+        torch.testing.assert_close(obs[:, PROPRIO_DIM:PROPRIO_DIM+SCAN_COUNT], expected)
+        self.assertEqual(float(obs[0, -1]), 0.5)
+        moved = s.clone()
+        moved[:, 18] = 0.5
+        xy_moved, _, _, _ = terrain_scan(moved, terrain, geometry)
+        self.assertFalse(torch.allclose(xy_moved[:, :SCAN_PER_TRACK], xy[:, :SCAN_PER_TRACK]))
+        torch.testing.assert_close(xy_moved[:, SCAN_PER_TRACK:], xy[:, SCAN_PER_TRACK:])
+
 
 
 if __name__ == "__main__":

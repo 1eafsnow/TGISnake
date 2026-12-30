@@ -2,9 +2,7 @@
 from dataclasses import asdict, dataclass
 import math
 
-REWARD_VERSION = "corridor_v3_wall_force"
-WALL_LABEL_SCALE = 100.0
-WALL_LOSS_WEIGHT = 0.25
+REWARD_VERSION = "open_goal_v4"
 
 
 @dataclass(frozen=True)
@@ -13,11 +11,9 @@ class RewardConfig:
     success: float = 15.0
     failure: float = 8.0
     time: float = 0.015
-    wall: float = 1.8
-    wall_force: float = 0.12
-    wall_force_deadband: float = 5.0
-    wall_force_scale: float = 100.0
-    wall_force_max_cost: float = 3.0
+    goal_proximity: float = 1.0  # per second, inverse squared distance
+    goal_facing: float = 0.5  # per second, facing goal when far
+    goal_radius: float = 0.5
     action: float = 0.01
     smoothness: float = 0.015
     track_roll: float = 0.03
@@ -40,7 +36,7 @@ class RewardConfig:
 
 
 def obstacle_count(mode, count):
-    if mode not in ("obstacles", "corridor"):
+    if mode not in ("open", "obstacles", "corridor"):
         raise ValueError("Unknown terrain mode")
     if count < 0:
         raise ValueError("Obstacle count must be nonnegative")

@@ -36,7 +36,8 @@ def write_scene(corridor, path, physics_hz=DEFAULT_PHYSICS_HZ):
     world = xml.find("worldbody")
     base = world.find("body")
     base.set("pos", f"{corridor.spawn[0]} {corridor.spawn[1]} 0.46")
-    base.set("quat", "0 0 0 1")  # robot forward is local -X; corridor begins +X
+    yaw = corridor.spawn_heading + np.pi  # robot forward is local -X
+    base.set("quat", f"{np.cos(yaw / 2)} 0 0 {np.sin(yaw / 2)}")
     ET.SubElement(world,"geom",name="floor",type="plane",size="50 50 0.1",
                   contype="3",conaffinity="3",friction="1 0.005 0.0001",rgba="0.54 0.58 0.61 1")
     for box in corridor.boxes:

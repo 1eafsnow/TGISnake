@@ -31,6 +31,9 @@ class Box:
 
 
 class Corridor:
+    is_open = False
+    progress_start = 1.15
+    spawn_heading = 0.0
     def __init__(self, seed=42, obstacles=12, radius=1.5):
         if radius < 1.0:
             raise ValueError("Bend radius must be at least 1 m")
@@ -140,9 +143,14 @@ class Corridor:
         take = lambda x: np.take_along_axis(x,idx[...,None],axis=-1)[...,0]
         return self.stations[idx]+take(t)*(self.stations[idx+1]-self.stations[idx]), np.sqrt(take(dist))
 
+    @property
+    def bounds(self):
+        return self.points.min(0), self.points.max(0)
+
     def raster(self):
-        low = np.floor((self.points.min(0)-1.5)/RESOLUTION)*RESOLUTION
-        high = self.points.max(0)+1.5
+        lo, hi = self.bounds
+        low = np.floor((lo-1.5)/RESOLUTION)*RESOLUTION
+        high = hi+1.5
         nx, ny = np.ceil((high-low)/RESOLUTION).astype(int)+1
         result = np.zeros((ny, nx), dtype=np.float32)
         # Rasterize only each box's local axis-aligned bounding rectangle.
@@ -160,3 +168,79 @@ class Corridor:
             mask = box.contains(np.stack((x, y), -1))
             view[mask] = np.maximum(view[mask], box.height)
         return low, result
+
+
+class OpenTerrain:
+    """Flat open arena with seeded low obstacles and an independent goal."""
+    is_open = True
+    progress_start = 0.0
+    goal_radius = 0.5
+
+    def __init__(self, seed=42, obstacles=12, arena_size=12.0,
+                 goal_min_distance=3.0, goal_max_distance=5.0):
+        if not (0 <= obstacles and 2.5 <= goal_min_distance <= goal_max_distance
+                and arena_size / 2 >= goal_max_distance + 0.75):
+            raise ValueError("Require nonnegative obstacles, 2.5 <= goal_min <= goal_max and arena half-size >= goal_max + 0.75 m")
+        rng = np.random.default_rng(seed)
+        self.seed = seed
+        self.bounds = (np.full(2, -arena_size / 2), np.full(2, arena_size / 2))
+        self.spawn = np.zeros(2)
+        bearing = rng.uniform(-np.pi, np.pi)
+        direction = np.array([np.cos(bearing), np.sin(bearing)])
+        self.spawn_heading = bearing + rng.uniform(-np.pi / 4, np.pi / 4)
+        self.length = float(rng.uniform(goal_min_distance, goal_max_distance))
+        self.goal = self.spawn + direction * self.length
+        self.goal_station = self.length
+        self.points = np.stack((self.spawn, self.goal))
+        self.stations = np.array([0.0, self.length])
+        self.angles = np.array([bearing, bearing])
+        self.headings = np.array([bearing])
+        self.walls = []
+        self.obstacles = []
+        for i in range(obstacles):
+            for attempt in range(3000):
+                half = rng.uniform([0.10, 0.12], [0.32, 0.40])
+                if i == 0:
+                    # One obstacle crosses the direct route; both sides remain open.
+                    half = rng.uniform([0.10, 0.12], [0.20, 0.26])
+                    xy = self.spawn + self.length * 0.5 * direction
+                else:
+                    xy = rng.uniform(self.bounds[0] + 0.6, self.bounds[1] - 0.6)
+                radius = np.linalg.norm(half)
+                if min(np.linalg.norm(xy - self.spawn), np.linalg.norm(xy - self.goal)) < 0.95 + radius:
+                    continue
+                if any(np.linalg.norm(xy - b.xy) < radius + np.linalg.norm(b.half) + 0.12 for b in self.obstacles):
+                    continue
+                self.obstacles.append(Box(f"obstacle_{i:02d}", xy, tuple(half),
+                                          rng.uniform(-np.pi, np.pi), rng.uniform(0.05, 0.20)))
+                break
+            else:
+                raise ValueError("Cannot place requested obstacles; reduce count or enlarge arena")
+        self.boxes = self.obstacles
+
+    def project(self, xy):
+        distance = np.linalg.norm(np.asarray(xy) - self.goal, axis=-1)
+        return self.length - distance, distance
+
+    raster = Corridor.raster
+
+
+def make_terrain(mode, seed, obstacles, arena_size=12.0, goal_min_distance=3.0,
+                 goal_max_distance=5.0):
+    if mode == "open":
+        return OpenTerrain(seed, obstacles, arena_size, goal_min_distance, goal_max_distance)
+    if mode in ("corridor", "obstacles"):
+        return Corridor(seed, 0 if mode == "corridor" else obstacles)
+    raise ValueError(f"Unknown terrain mode: {mode}")
+
+
+def add_terrain_arguments(parser, default_mode="open", inherit=False):
+    parser.add_argument("--terrain_mode", choices=("open", "obstacles", "corridor"), default=default_mode)
+    parser.add_argument("--arena_size", type=float, default=None if inherit else 12.0)
+    parser.add_argument("--goal_min_distance", type=float, default=None if inherit else 3.0)
+    parser.add_argument("--goal_max_distance", type=float, default=None if inherit else 5.0)
+
+
+def terrain_from_args(args, seed):
+    return make_terrain(args.terrain_mode, seed, args.obstacles, args.arena_size,
+                        args.goal_min_distance, args.goal_max_distance)

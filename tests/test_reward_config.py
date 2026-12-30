@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 
 from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall
-from tgi_snake.terrain import Corridor
+from tgi_snake.terrain import Corridor, OpenTerrain
 
 try:
     import torch
@@ -67,17 +67,34 @@ class RewardConfigTests(unittest.TestCase):
         force = torch.zeros(2, CONTACT, 3)
         force[1, geometry.nontrack_indices[0], 2] = 100.0
         force.requires_grad_()
-        result = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.zeros(2))
+        result = reward(state, nxt, action, terrain, geometry, force)
         self.assertEqual(float(result.collision_cost[0]), 0.0)
         self.assertGreater(float(result.collision_cost[1]), 0.0)
         self.assertTrue(torch.isfinite(result.value).all())
         result.value.sum().backward()
         self.assertTrue(torch.isfinite(nxt.grad).all())
         self.assertTrue(torch.isfinite(force.grad).all())
-        with torch.no_grad():
-            no_wall = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.zeros(2))
-            hit_wall = reward(state, nxt, action, terrain, geometry, force, wall_force=torch.full((2,), 105.0))
-            torch.testing.assert_close(no_wall.value - hit_wall.value, torch.full((2,), 0.12))
+        self.assertFalse(hasattr(result, "wall_force_cost"))
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_open_goal_reward(self):
+        from tgi_snake.learning import CONTACT, Geometry, Terrain, reward, STATE
+        arena = OpenTerrain(7, 0)
+        terrain, geometry = Terrain(arena), Geometry()
+        state = torch.zeros(3, STATE)
+        state[:, 2] = 0.3
+        state[:, 3:12] = torch.eye(3).reshape(1, 9)
+        nxt = state.clone()
+        nxt[0, :2] = terrain.goal
+        nxt[1, :2] = terrain.goal * 0.5
+        nxt[2, :2] = 10
+        action = torch.zeros(3, 6)
+        force = torch.zeros(3, CONTACT, 3)
+        result = reward(state, nxt, action, terrain, geometry, force)
+        self.assertEqual(result.success.tolist(), [True, False, False])
+        self.assertEqual(result.outside.tolist(), [False, False, True])
+        self.assertGreater(float(result.value[0]), float(result.value[1]))
+        self.assertTrue(torch.isfinite(result.value).all())
 
 
 

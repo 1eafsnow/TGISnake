@@ -3,12 +3,13 @@ import argparse
 import time
 import numpy as np
 import torch
-from .terrain import Corridor, episode_seed
+from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
 from .model import BODIES, source_geometry
 from .sim import SnakeSim
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 from .control import TRACK_SPEED_LIMIT, CONTROL_VERSION
 from .scan_view import ScanCloud
+from .web_viewer import add_goal_marker
 from .scan_config import require_observation_version
 
 
@@ -16,7 +17,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device",default="cuda:0")
     p.add_argument("--seed",type=int,default=42)
-    p.add_argument("--obstacles",type=int,default=12)
+    add_terrain_arguments(p, default_mode=None, inherit=True)
+    p.add_argument("--obstacles",type=int,default=None)
     p.add_argument("--fixed_map",action="store_true",help="Reuse the same map at every reset")
     p.add_argument("--speed",type=float,default=6.0,help="Both positive belt targets, rad/s")
     p.add_argument("--host",default="0.0.0.0")
@@ -24,13 +26,19 @@ def main():
     p.add_argument("--fps",type=float,default=15)
     p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ)
     p.add_argument("--hide_scan",action="store_true",help="Hide the TGI terrain scan at startup")
-    p.add_argument("--scan_point_size",type=float,default=0.045,help="Scan marker diameter (m)")
+    p.add_argument("--scan_point_size",type=float,default=0.025,help="Scan marker diameter (m)")
     p.add_argument("--run_without_client",action="store_true",help="Do not pause physics when no browser is connected")
     p.add_argument("--checkpoint",help="Optional trained actor; without it use fixed action")
     p.add_argument("--episode_seconds",type=float,default=60)
     p.add_argument("--nconmax",type=int,default=256)
     p.add_argument("--njmax",type=int,default=1024)
     args = p.parse_args()
+    checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True) if args.checkpoint else None
+    train_cfg = checkpoint.get("args", {}) if checkpoint else {}
+    for name, default in (("terrain_mode", "open"), ("obstacles", 12), ("arena_size", 12.0),
+                          ("goal_min_distance", 3.0), ("goal_max_distance", 5.0)):
+        if getattr(args, name) is None:
+            setattr(args, name, train_cfg.get(name, default))
     if not 0<=args.speed<=TRACK_SPEED_LIMIT or args.fps<=0 or args.scan_point_size<=0 or args.episode_seconds<=0 or args.seed<0 or args.obstacles<0:
         p.error(f"speed must be 0–{TRACK_SPEED_LIMIT:g} rad/s and fps must be positive")
     try:
@@ -40,7 +48,7 @@ def main():
     import viser
     from .learning import Actor, Terrain, Geometry, observe
     round_index = 0
-    corridor = Corridor(args.seed if args.fixed_map else episode_seed(args.seed, round_index),args.obstacles)
+    corridor = terrain_from_args(args, args.seed if args.fixed_map else episode_seed(args.seed, round_index))
     sim = SnakeSim(corridor,1,args.device,args.nconmax,args.njmax, physics_hz=args.physics_hz)
     # The fixed-action test uses the exact same terrain/geometry as training.
     terrain = Terrain(corridor).to(args.device)
@@ -48,7 +56,6 @@ def main():
     actor = None
     if args.checkpoint:
         actor = Actor().to(args.device).eval()
-        checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True)
         if checkpoint.get("control_version") != CONTROL_VERSION:
             raise ValueError("Checkpoint controller differs; train with the updated controller first.")
         require_observation_version(checkpoint)
@@ -60,7 +67,7 @@ def main():
         for handle in reversed(map_handles):
             handle.remove()
         map_handles.clear()
-        low, high = corridor.points.min(0), corridor.points.max(0)
+        low, high = corridor.bounds
         center = (low+high)/2
         size = high-low+4
         map_handles.append(server.scene.add_grid(
@@ -74,6 +81,9 @@ def main():
                 color=(100,112,125) if box.name.startswith("wall") else (205,126,45)
             ))
         for name,xy,color in (("start",corridor.spawn,(60,200,100)),("goal",corridor.goal,(50,150,255))):
+            if corridor.is_open and name == "goal":
+                map_handles.append(add_goal_marker(server.scene, xy))
+                continue
             map_handles.append(server.scene.add_box(
                 "/"+name,dimensions=(0.15,0.75,0.012),position=(*xy,0.006),color=color
             ))
@@ -124,12 +134,10 @@ def main():
                 round_index += 1
                 sim.close()
                 del sim
-                corridor = Corridor(episode_seed(args.seed, round_index), args.obstacles)
+                corridor = terrain_from_args(args, episode_seed(args.seed, round_index))
                 sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax, physics_hz=args.physics_hz)
                 terrain = Terrain(corridor).to(args.device)
                 draw_map()
-                for client in server.get_clients().values():
-                    camera(client)
             t = 0.0
             reset_requested = False
         if not pause.value and (args.run_without_client or server.get_clients()):
@@ -137,7 +145,7 @@ def main():
                 action[:,[0,5]] = speed.value/TRACK_SPEED_LIMIT
             else:
                 with torch.no_grad():
-                    action = actor(observe(sim.state(),terrain,geometry))
+                    action = actor(observe(sim.state(), terrain, geometry, torch.full((1,), 1 - t / args.episode_seconds, device=args.device)))
             state,_ = sim.step(action)
             t += 0.02
         now = time.monotonic()
@@ -150,7 +158,7 @@ def main():
             scan.update(current, terrain, geometry)
             s = current[0].cpu().numpy()
             progress = corridor.project(s[:2])[0]
-            info.content = f"**地图种子：** {corridor.seed}\n\n**仿真时间：** {t:.1f} s\n\n**通道进度：** {progress:.2f} / {corridor.goal_station:.2f} m\n\n**履带实际转速：** {s[26]:.2f}, {s[27]:.2f} rad/s"
+            info.content = f"**地图种子：** {corridor.seed}\n\n**仿真时间：** {t:.1f} s\n\n**任务进度：** {progress-corridor.progress_start:.2f} / {corridor.goal_station-corridor.progress_start:.2f} m\n\n**目标距离：** {np.linalg.norm(s[:2]-corridor.goal):.2f} m\n\n**履带实际转速：** {s[26]:.2f}, {s[27]:.2f} rad/s"
             next_frame = now+1/args.fps
         deadline = max(deadline+0.02,time.monotonic())
         time.sleep(max(0,deadline-time.monotonic()))

@@ -4,13 +4,12 @@ from pathlib import Path
 import json
 import math
 import torch
-from .terrain import Corridor, episode_seed
+from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
 from .replay_history import MapHistory
 from .sim import DT, SnakeSim
 from .control import CONTROL_VERSION
 from .training_stats import TrainingStats
-from .reward_config import (REWARD_VERSION, RewardConfig, advance_stall, obstacle_count,
-                            WALL_LABEL_SCALE, WALL_LOSS_WEIGHT)
+from .reward_config import (REWARD_VERSION, RewardConfig, advance_stall, obstacle_count)
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 from .scan_config import OBSERVATION_VERSION, observation_spec, require_observation_version
 from .learning import Terrain, Geometry, Actor, WorldModel, mlp, OBS, STATE, CONTACT, observe, reward
@@ -22,26 +21,26 @@ class Replay:
         self.a = torch.empty((size, 6), device=device)
         self.n = torch.empty_like(self.s)
         self.f = torch.empty((size, CONTACT, 3), device=device)
-        self.wall_force = torch.empty(size, device=device)
+        self.remaining = torch.empty(size, device=device)
         self.stall_reference = torch.empty(size, device=device)
         self.stall_age = torch.empty(size, dtype=torch.long, device=device)
         self.size = size
         self.history = MapHistory(size, max_maps, seed)
 
-    def push(self, s, a, n, f, wall_force, ref, age, indices, round_index, terrain):
+    def push(self, s, a, n, f, remaining, ref, age, indices, round_index, terrain):
         count = len(indices)
         if not count:
             return
         idx = (torch.arange(count, device=s.device) + self.history.total) % self.size
         for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f),
-                         (self.wall_force, wall_force), (self.stall_reference, ref), (self.stall_age, age)):
+                         (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age)):
             dst[idx] = src.index_select(0, indices)
         self.history.append(round_index, count, terrain)
 
     def sample(self, batch):
         span = self.history.choose()
         i = torch.randint(span.start, span.stop, (batch,), device=self.s.device) % self.size
-        return self.s[i], self.a[i], self.n[i], self.f[i], self.wall_force[i], span.terrain, self.stall_reference[i], self.stall_age[i]
+        return self.s[i], self.a[i], self.n[i], self.f[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i]
 
 
 def optimize(loss,opt,params):
@@ -56,13 +55,10 @@ def main():
     p.add_argument("--device",default="cuda:0")
     p.add_argument("--num_envs",type=int,default=32)
     p.add_argument("--seed",type=int,default=42)
-    p.add_argument("--terrain_mode", choices=("obstacles", "corridor"), default="obstacles",
-                   help="Random obstacles or curved corridor with no obstacles")
+    add_terrain_arguments(p)
     p.add_argument("--obstacles", type=int, default=12)
     p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ,
                    help="Physics frequency in Hz; must be a multiple of 50")
-    p.add_argument("--wall_warmup", type=int, default=100,
-                   help="World-model-only iterations after loading an old model without wall-force head")
     p.add_argument("--stall_seconds", type=float, default=10.0)
     p.add_argument("--stall_distance", type=float, default=0.10)
     p.add_argument("--fast_matmul", action="store_true",
@@ -91,8 +87,6 @@ def main():
         physics_substeps(args.physics_hz)
     except ValueError as error:
         p.error(str(error))
-    if args.wall_warmup < 0:
-        p.error("--wall_warmup must be nonnegative")
     if args.ckpt_every < 1:
         p.error("--ckpt_every must be a positive integer")
     if args.seed < 0 or args.obstacles < 0:
@@ -100,8 +94,12 @@ def main():
     if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):
         p.error("Stall time and distance must be finite and positive")
     args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
-    if args.obstacles == 0:
+    if args.obstacles == 0 and args.terrain_mode == "obstacles":
         args.terrain_mode = "corridor"
+    try:
+        terrain_from_args(args, args.seed)
+    except ValueError as error:
+        p.error(str(error))
     config = RewardConfig(stall_seconds=args.stall_seconds, stall_distance=args.stall_distance)
     if args.fast_matmul:
         torch.set_float32_matmul_precision("high")
@@ -120,7 +118,6 @@ def main():
     oa,ow,oc = [torch.optim.Adam(m.parameters(), lr=lr, foreach=True) for m,lr in ((actor,1e-4),(wm,3e-4),(critic,3e-4))]
     start = 0
     round_index = 0
-    wall_ready_iteration = 0
     if args.resume:
         ck = torch.load(args.resume,map_location=dev,weights_only=True)
         if ck.get("control_version") != CONTROL_VERSION:
@@ -136,20 +133,8 @@ def main():
         oc.load_state_dict(ck["critic_opt"])
         start = ck["iteration"] + 1
         round_index = int(ck.get("round_index", -1)) + 1
-        missing = wm.load_state_dict(ck["world_model"], strict=False)
-        old_head = set(missing.missing_keys) == {"wall_contact.weight", "wall_contact.bias"}
-        if missing.unexpected_keys or (missing.missing_keys and not old_head):
-            raise ValueError(f"Incompatible world-model checkpoint: {missing}")
-        if old_head:
-            import warnings
-            wall_ready_iteration = start + args.wall_warmup
-            # Old Adam state has fewer parameters, so keep trained weights but
-            # rebuild only the world-model optimizer for the additional head.
-            warnings.warn("Old world model lacks wall-force head; world-model Adam "
-                          "reinitialized, actor/critic updates temporarily paused.")
-        else:
-            ow.load_state_dict(ck["wm_opt"])
-            wall_ready_iteration = int(ck.get("wall_ready_iteration", 0))
+        wm.load_state_dict(ck["world_model"])
+        ow.load_state_dict(ck["wm_opt"])
         if int(ck.get("args", {}).get("physics_hz", DEFAULT_PHYSICS_HZ)) != args.physics_hz:
             import warnings
             warnings.warn("Physics frequency differs from checkpoint; dynamics must adapt.")
@@ -183,7 +168,7 @@ def main():
             sim.close()
             sim = None
         map_seed = args.seed if args.fixed_map else episode_seed(args.seed, round_index)
-        corridor = Corridor(map_seed, args.obstacles)
+        corridor = terrain_from_args(args, map_seed)
         terrain = Terrain(corridor).to(dev)
         sim = SnakeSim(corridor, args.num_envs, dev, args.nconmax, args.njmax, physics_hz=args.physics_hz)
         s = sim.state()
@@ -198,17 +183,17 @@ def main():
     def collect(steps, random=False):
         nonlocal s, active, round_index, active_indices, stall_ref, stall_age
         for _ in range(steps):
+            remaining = (1 - sim.steps.float() / args.episode_steps).clamp(0, 1)
             if random:
                 a = torch.rand((args.num_envs, 6), device=dev)*2-1
                 a[:, [0, 5]] = 0.55+0.35*a[:, [0, 5]]
                 a[:, 1:5] *= 0.45
             else:
-                a = (actor(observe(s, terrain, geom)) +
+                a = (actor(observe(s, terrain, geom, remaining)) +
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            wall_force = sim.wall_force
-            result = reward(s, nxt, a, terrain, geom, f, config, wall_force=wall_force)
+            result = reward(s, nxt, a, terrain, geom, f, config)
             next_ref, next_age, stuck = advance_stall(
                 torch, result.progress, stall_ref, stall_age, result.done, config, DT
             )
@@ -216,19 +201,17 @@ def main():
             rewards = result.value - config.stall_penalty * stuck.float()
             done = terminal | (sim.steps >= args.episode_steps)
             if not (torch.isfinite(nxt.index_select(0, active_indices)).all()
-                    & torch.isfinite(f.index_select(0, active_indices)).all()
-                    & torch.isfinite(wall_force.index_select(0, active_indices)).all()):
+                    & torch.isfinite(f.index_select(0, active_indices)).all()):
                 raise FloatingPointError("Non-finite Newton state")
-            replay.push(s, a, nxt, f, wall_force, stall_ref, stall_age, active_indices, round_index, terrain)
+            replay.push(s, a, nxt, f, remaining, stall_ref, stall_age, active_indices, round_index, terrain)
             stats.record_step(rewards, active, terminal, done, result.success, sim.steps,
-                              result=result, stuck=stuck, goal_station=terrain.goal_station, wall_force=wall_force)
+                              result=result, stuck=stuck, goal_station=terrain.goal_station, progress_start=terrain.progress_start)
             stall_ref, stall_age = next_ref, next_age
             active = active & ~done
             active_indices = active.nonzero(as_tuple=True)[0]
             if len(active_indices) == 0:
                 phase = ("warmup" if warming_up else
                          "world_model_only" if completed_iterations < args.model_only else
-                         "wall_model_warmup" if completed_iterations < wall_ready_iteration else
                          "actor_critic")
                 print(stats.finish_round(
                     replay.history,
@@ -255,36 +238,36 @@ def main():
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
-            x, a, y, f, wall_labels, model_terrain, _, _ = replay.sample(args.batch)
-            pred, force, wall_prediction = wm(x, a, model_terrain, geom)
+            x, a, y, f, remaining, model_terrain, _, _ = replay.sample(args.batch)
+            pred, force = wm(x, a, model_terrain, geom, remaining=remaining)
             state_loss = (pred - y).square().mean()
             force_loss = ((force - f) / 50).square().mean()
-            wall_loss = ((wall_prediction - wall_labels) / WALL_LABEL_SCALE).square().mean()
-            loss = state_loss + 0.25 * force_loss + WALL_LOSS_WEIGHT * wall_loss
+            loss = state_loss + 0.25 * force_loss
             optimize(loss, ow, wm.parameters())
-            stats.record_world(loss, state_loss, force_loss, wall_loss)
-        if it >= max(args.model_only, wall_ready_iteration):
-            x, _, _, _, _, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
+            stats.record_world(loss, state_loss, force_loss)
+        if it >= args.model_only:
+            x, _, _, _, remaining, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
             wm.requires_grad_(False)
             critic.requires_grad_(False)
             alive = torch.ones(len(x),device=dev)
             rs,vs,masks,continuations,obs = [],[],[],[],[]
-            ob = observe(x, imag_terrain, geom)
+            ob = observe(x, imag_terrain, geom, remaining)
             for t in range(args.horizon):
                 a = actor(ob)
-                y, predicted_force, predicted_wall = wm(x, a, imag_terrain, geom, observation=ob)
-                result = reward(x, y, a, imag_terrain, geom, predicted_force, config, wall_force=predicted_wall)
+                y, predicted_force = wm(x, a, imag_terrain, geom, observation=ob)
+                result = reward(x, y, a, imag_terrain, geom, predicted_force, config)
                 imag_ref, imag_age, stuck = advance_stall(
                     torch, result.progress, imag_ref, imag_age, result.done, config, DT
                 )
                 r = result.value - config.stall_penalty * stuck.float()
-                done = result.done | stuck
+                done = result.done | stuck | (remaining <= 1 / args.episode_steps + 1e-7)
+                remaining = (remaining - 1 / args.episode_steps).clamp_min(0)
                 obs.append(ob)
                 rs.append(r)
                 masks.append(alive)
                 alive = alive*(~done)
                 continuations.append(alive)
-                next_ob = observe(y, imag_terrain, geom)
+                next_ob = observe(y, imag_terrain, geom, remaining)
                 vs.append(critic(next_ob).squeeze(-1) * alive)
                 x = torch.where(alive[:, None].bool(), y, x)
                 ob = torch.where(alive[:, None].bool(), next_ob, ob)
@@ -308,7 +291,6 @@ def main():
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
             ck = dict(control_version=CONTROL_VERSION, observation_version=OBSERVATION_VERSION,
                       reward_version=REWARD_VERSION, reward_config=config.spec(),
-                      wall_ready_iteration=wall_ready_iteration,
                       observation=observation_spec(), iteration=it,round_index=round_index,actor=actor.state_dict(),world_model=wm.state_dict(),critic=critic.state_dict(),
                       actor_opt=oa.state_dict(),wm_opt=ow.state_dict(),critic_opt=oc.state_dict(),args=vars(args))
             torch.save(ck,log/"latest.tmp")

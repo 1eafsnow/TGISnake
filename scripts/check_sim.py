@@ -24,7 +24,6 @@ if __name__ == "__main__":
     print("Forward displacement [m]:",dx.cpu().tolist())
     print("Actual belt velocities [rad/s]:",state[:,26:28].cpu().tolist())
     print("Mean contact force [N]:",force.norm(dim=-1).sum(-1).cpu().tolist())
-    print("Mean robot-wall contact force [N]:", sim.wall_force.cpu().tolist())
     if not torch.isfinite(state).all() or not (dx>0.04).all():
         raise RuntimeError("Forward propulsion did not pass; check the installed surfacevel support and contact mapping.")
     print("PASS: positive front/rear targets propel the robot forward.")
