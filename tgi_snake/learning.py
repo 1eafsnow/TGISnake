@@ -9,7 +9,7 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig, ground_contact_cost
+from .reward_config import RewardConfig, ground_contact_cost, posture_costs
 from .floor_contact import GROUND_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
@@ -117,7 +117,15 @@ class Geometry(nn.Module):
         self.geom_bodies = [BODIES.index(b) for b,g in GEOMS]
         reg("body_pos",[attr(bodies[b],"pos","0 0 0") for b in BODIES[1:]])
         reg("body_rot",[quat_matrix(attr(bodies[b],"quat","1 0 0 0")) for b in BODIES[1:]])
+        # The base inertial origin is the actual base-link COM in the MJCF.
+        reg("base_com", attr(bodies["base_link"].find("inertial"), "pos", "0 0 0"))
         joints = [bodies[b].find("joint") for b in BODIES[1:]]
+        self.register_buffer("pitch_joint_indices", torch.tensor(
+            [JOINTS.index("front_joint1"), JOINTS.index("back_joint1")], dtype=torch.long
+        ))
+        # Horizontal footprint/look-ahead probes for both tracks, including
+        # a little beyond each end so climbing can begin before contact.
+        reg("posture_probe", [[x, y] for x in (-0.45, 0.0, 0.45) for y in (-0.12, 0.0, 0.12)])
         reg("joint_pos",[attr(j,"pos","0 0 0") for j in joints])
         reg("joint_axis",[attr(j,"axis","0 0 1") for j in joints])
         points = []
@@ -269,12 +277,16 @@ class RewardResult(NamedTuple):
     collision_cost: torch.Tensor
     effort_cost: torch.Tensor
     slip_cost: torch.Tensor
+    pitch_change_cost: torch.Tensor
+    pitch_neutral_cost: torch.Tensor
+    base_height_cost: torch.Tensor
+    base_height_m: torch.Tensor
 
 
 def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground_force):
     """Same differentiable reward for measured and predicted contact forces."""
     old_points = geometry.positions(s)
-    points, body_r, geom_r = geometry.kinematics(nxt)
+    points, body_r, geom_r, body_p = geometry.kinematics(nxt, return_body_positions=True)
     station, lateral = terrain.project(torch.stack((s[:, :2], nxt[:, :2]), 1))
     p0, p1 = station[:, 0], station[:, 1]
     dist = lateral[:, 1]
@@ -324,11 +336,38 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground
     slip = (((tangential + belt_velocity) / (TRACK_RADIUS * TRACK_SPEED_LIMIT))
             .square().clamp_max(4.0) * contact_weight).sum(-1) / contact_weight.sum(-1).clamp_min(1.0)
 
+    # Use small terrain probes around each articulated track and the base.
+    # Derive height from the inertial COM, relative to the terrain under it.
+    com = body_p[:, 0] + mv(body_r[:, 0], geometry.base_com)
+    centers = body_p[:, geometry.track_bodies, :2]
+    rotations = body_r[:, geometry.track_bodies]
+    axis = rotations[..., :2, 0]
+    lateral_axis = rotations[..., :2, 1]
+    fallback = torch.stack((lateral_axis[..., 1], -lateral_axis[..., 0]), -1)
+    axis = F.normalize(torch.where(axis.norm(dim=-1, keepdim=True) > 0.05, axis, fallback), dim=-1)
+    side = torch.stack((-axis[..., 1], axis[..., 0]), -1)
+    probe = geometry.posture_probe
+    xy = (centers[:, :, None] + axis[:, :, None] * probe[None, None, :, 0:1]
+          + side[:, :, None] * probe[None, None, :, 1:2])
+    heights = terrain.query(torch.cat((com[:, None, :2], xy.flatten(1, 2)), dim=1))
+    base_height = com[:, 2] - heights[:, 0]
+    # Stop gradients through the terrain-dependent relief weight: avoid
+    # rewarding movement toward an obstacle solely to reduce posture costs.
+    roughness = (heights.amax(-1) - heights.amin(-1)).detach()
+    pitch = geometry.pitch_joint_indices
+    pitch_delta = (a - s[:, 28:34])[:, 1:5].index_select(1, pitch)
+    pitch_angles = nxt[:, 18:22].index_select(1, pitch)
+    pitch_change, pitch_neutral, height_cost = posture_costs(
+        torch, pitch_delta, pitch_angles, base_height, roughness, config, Q_TARGET_LIMIT
+    )
+
     value = (config.progress * (p1 - p0) - config.time + goal_bonus
              - config.action * a.square().mean(-1)
              - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
              - config.ground_contact * ground_cost - config.nontrack_contact * collision
              - config.joint_effort * effort - config.belt_slip * slip
+             - config.pitch_change * pitch_change - config.pitch_neutral * pitch_neutral
+             - config.base_height * height_cost
              + config.success * success.float() - config.failure * failure.float())
     return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        ground_cost, collision, effort, slip)
+                        ground_cost, collision, effort, slip, pitch_change, pitch_neutral, height_cost, base_height)

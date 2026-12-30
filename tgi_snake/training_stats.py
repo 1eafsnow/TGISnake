@@ -37,6 +37,10 @@ def format_round_report(report):
         f"| collision_cost={format_mean(report.get('collision_cost'))} "
         f"| effort_cost={format_mean(report.get('effort_cost'))} "
         f"| slip_cost={format_mean(report.get('slip_cost'))}",
+        f"Posture: pitch_change_cost={format_mean(report.get('pitch_change_cost'))} "
+        f"| pitch_neutral_cost={format_mean(report.get('pitch_neutral_cost'))} "
+        f"| base_height_cost={format_mean(report.get('base_height_cost'))} "
+        f"| mean_base_height_m={format_mean(report.get('mean_base_height_m'))}",
         f"Run total: episodes={total} success={total_successes}/{total} "
         f"({100 * total_successes / max(1, total):.2f}%)",
         f"Real reward: episode_mean={format_mean(report['episode_reward'])} "
@@ -68,7 +72,7 @@ class TrainingStats:
         self.episode_returns = torch.zeros(num_envs, device=device)
         # Successes, failures, timeouts, return sum, length sum, step reward sum.
         self.outcomes = torch.zeros(6, device=device)
-        self.task = torch.zeros(12, device=device)
+        self.task = torch.zeros(16, device=device)
         self.base_contact_seen = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self.track_contact_seen = torch.zeros_like(self.base_contact_seen)
         self.peak_progress = torch.zeros(num_envs, device=device)
@@ -116,6 +120,10 @@ class TrainingStats:
                 torch.where(completed, self.peak_progress * (goal_station - progress_start), 0.0).sum(),
                 (completed & success & (self.base_contact_seen | self.track_contact_seen)).sum(),
                 (active & (result.base_fall | result.track_fall)).sum(),
+                torch.where(active, result.pitch_change_cost, 0.0).sum(),
+                torch.where(active, result.pitch_neutral_cost, 0.0).sum(),
+                torch.where(active, result.base_height_cost, 0.0).sum(),
+                torch.where(active, result.base_height_m, 0.0).sum(),
             ))
             self.peak_progress.masked_fill_(completed, 0.0)
             self.base_contact_seen.masked_fill_(completed, False)
@@ -140,7 +148,7 @@ class TrainingStats:
         # Only transfer training statistics to the CPU at the round boundary.
         success, failure, timeout, returns, lengths, rewards = self.outcomes.tolist()
         world, state, force, actor, critic, ground_loss = self.losses.tolist()
-        base, track, outside, stuck, peak, ground_cost, collision, effort, slip, peak_m, recovered, contact_steps = self.task.tolist()
+        base, track, outside, stuck, peak, ground_cost, collision, effort, slip, peak_m, recovered, contact_steps, pitch_change, pitch_neutral, height_cost, base_height = self.task.tolist()
         count = int(success + failure + timeout)
         self.total_episodes += count
         self.total_successes += int(success)
@@ -161,6 +169,10 @@ class TrainingStats:
             collision_cost=mean_or_none(collision, transitions),
             effort_cost=mean_or_none(effort, transitions),
             slip_cost=mean_or_none(slip, transitions),
+            pitch_change_cost=mean_or_none(pitch_change, transitions),
+            pitch_neutral_cost=mean_or_none(pitch_neutral, transitions),
+            base_height_cost=mean_or_none(height_cost, transitions),
+            mean_base_height_m=mean_or_none(base_height, transitions),
             episodes=count,
             successes=int(success),
             failures=int(failure),

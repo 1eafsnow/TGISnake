@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall, ground_contact_cost
+from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall, ground_contact_cost, posture_costs
 from tgi_snake.terrain import Corridor, OpenTerrain
 
 try:
@@ -40,6 +40,20 @@ class RewardConfigTests(unittest.TestCase):
         np.testing.assert_allclose(cost, [0, 1, 1.5, 0])
         self.assertEqual(base.tolist(), [False, True, False, False])
         self.assertEqual(track.tolist(), [False, False, True, False])
+
+    def test_default_stall_and_posture_weights(self):
+        config = RewardConfig()
+        self.assertEqual(config.stall_seconds, 20.0)
+        self.assertEqual(config.stall_limit(0.02), 1000)
+        delta = np.array([[0.5, -0.5]] * 4)
+        pitch = np.array([[np.pi / 4, -np.pi / 4]] * 4)
+        heights = np.array([0.10, 0.22, 0.22, 0.05])
+        roughness = np.array([0., 0., 0.1, 0.])
+        change, neutral, cost = posture_costs(np, delta, pitch, heights, roughness, config, np.pi / 2)
+        np.testing.assert_allclose(change, [0.25, 0.25, 0.0625, 0.25])
+        np.testing.assert_allclose(neutral, [0.25, 0.25, 0.0625, 0.25])
+        np.testing.assert_allclose(cost, [0., 1., 0.25, 0.], atol=1e-7)
+        self.assertGreater(config.pitch_change, config.smoothness)
 
     @unittest.skipIf(torch is None, "PyTorch unavailable")
     def test_projection_matches_full_centerline(self):
@@ -118,6 +132,32 @@ class RewardConfigTests(unittest.TestCase):
         self.assertEqual(result.done.tolist(), [False, False, False, True])
         self.assertEqual(result.success.tolist(), [False, False, False, True])
         self.assertAlmostEqual(float(result.value[0] - result.value[2]), 0.06, places=5)
+
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_pitch_indices_and_base_clearance(self):
+        from tgi_snake.learning import CONTACT, Geometry, Terrain, reward, STATE
+        arena = OpenTerrain(7, 0)
+        terrain, geometry = Terrain(arena), Geometry()
+        self.assertEqual(geometry.pitch_joint_indices.tolist(), [0, 2])
+        s = torch.zeros(3, STATE)
+        s[:, 2] = 0.12
+        s[:, 3:12] = torch.eye(3).flatten()
+        nxt = s.clone()
+        nxt[2, 2] = 0.22
+        nxt[0, 18] = 0.5
+        nxt[1, 19] = 0.5
+        action = torch.zeros(3, 6)
+        action[0, 1] = 0.5
+        action[1, 2] = 0.5
+        result = reward(s, nxt, action, terrain, geometry,
+                        torch.zeros(3, CONTACT, 3), ground_force=torch.zeros(3, 3))
+        self.assertGreater(float(result.pitch_change_cost[0]), 0)
+        self.assertEqual(float(result.pitch_change_cost[1]), 0)
+        self.assertGreater(float(result.pitch_neutral_cost[0]), 0)
+        self.assertEqual(float(result.pitch_neutral_cost[1]), 0)
+        self.assertAlmostEqual(float(result.base_height_cost[2]), 1.0, places=5)
+        self.assertEqual(float(result.base_height_cost[0]), 0.0)
 
 
 

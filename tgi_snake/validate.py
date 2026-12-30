@@ -120,7 +120,9 @@ def main():
         if getattr(args, name) is None:
             setattr(args, name, train_cfg.get(name, default))
     if args.stall_seconds is None:
-        args.stall_seconds = float(saved_rewards.get("stall_seconds", 10.0))
+        args.stall_seconds = float(saved_rewards.get("stall_seconds", RewardConfig().stall_seconds)
+                                   if checkpoint.get("reward_version") == REWARD_VERSION
+                                   else RewardConfig().stall_seconds)
     if args.stall_distance is None:
         args.stall_distance = float(saved_rewards.get("stall_distance", 0.10))
     if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):

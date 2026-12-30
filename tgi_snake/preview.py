@@ -11,7 +11,7 @@ from .timing import DT, DEFAULT_PHYSICS_HZ, physics_substeps
 from .control import TRACK_SPEED_LIMIT, CONTROL_VERSION, Q_TARGET_LIMIT
 from .floor_contact import SHELL_GROUPS
 from .preview_actions import SmoothRandomAction, PreviewAlerts
-from .reward_config import RewardConfig, advance_stall
+from .reward_config import REWARD_VERSION, RewardConfig, advance_stall
 from .scan_view import ScanCloud
 from .web_viewer import add_goal_marker
 from .scan_config import require_observation_version
@@ -152,7 +152,10 @@ def main():
     info = server.gui.add_markdown("等待运行")
     diagnostics = server.gui.add_markdown("等待惩罚诊断")
     mode_name = "checkpoint 策略" if actor is not None else "固定前进" if args.fixed_action else "平滑随机"
-    config = RewardConfig(**checkpoint.get("reward_config", {})) if checkpoint else RewardConfig()
+    saved_rewards = dict(checkpoint.get("reward_config", {})) if checkpoint else {}
+    if checkpoint and checkpoint.get("reward_version") != REWARD_VERSION:
+        saved_rewards["stall_seconds"] = RewardConfig().stall_seconds
+    config = RewardConfig(**saved_rewards)
     shells = list(shell_handles)
     shell_indices = torch.tensor([i for i, (_, g) in enumerate(source_geometry())
                                   if g.get("name") in shell_handles], device=args.device, dtype=torch.long)
@@ -163,7 +166,7 @@ def main():
     # Ground groups, shell net forces, slip, effort, stall, outside.
     peaks = torch.zeros(3 + len(shells) + 4, device=args.device)
     # Weighted penalties: ground, nontrack, effort, slip, action, change, time, stall, outside, retreat.
-    penalties = torch.zeros(10, device=args.device)
+    penalties = torch.zeros(13, device=args.device)
     last_reward = torch.zeros(1, device=args.device)
     state = sim.state()
     stall_ref, _ = terrain.project(state[:, :2])
@@ -238,6 +241,9 @@ def main():
                     config.stall_penalty * stuck[0].float(),
                     config.failure * outcome.outside[0].float(),
                     config.progress * (previous_progress[0] - outcome.progress[0]).clamp_min(0),
+                    config.pitch_change * outcome.pitch_change_cost[0],
+                    config.pitch_neutral * outcome.pitch_neutral_cost[0],
+                    config.base_height * outcome.base_height_cost[0],
                 ))
                 previous_progress = outcome.progress
                 penalties = torch.maximum(penalties, costs)
@@ -293,7 +299,7 @@ def main():
             for flag, label in zip(active[-4:], ["履带明显打滑", "关节力矩较高", "停滞（训练会结束）", "越界（训练会结束）"]):
                 if flag:
                     messages.append("⚠️ **" + label + "**")
-            labels = ["碰撞体触地", "非履带碰撞", "关节力矩", "履带打滑", "动作幅度", "动作变化", "时间", "停滞", "越界", "远离目标"]
+            labels = ["碰撞体触地", "非履带碰撞", "关节力矩", "履带打滑", "动作幅度", "动作变化", "时间", "停滞", "越界", "远离目标", "俯仰动作变化", "俯仰偏离中立", "基座重心过高"]
             diagnostics.content = (
                 ("\n\n".join(messages) if messages else "🟢 未触发明显异常行为") +
                 "\n\n**最新单步奖励：** " + f"{snapshot[-1]:+.4f}" +

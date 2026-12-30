@@ -61,8 +61,8 @@ def main():
     p.add_argument("--obstacles", type=int, default=DEFAULT_OBSTACLES)
     p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ,
                    help="Physics frequency in Hz; must be a multiple of 50")
-    p.add_argument("--stall_seconds", type=float, default=10.0)
-    p.add_argument("--stall_distance", type=float, default=0.10)
+    p.add_argument("--stall_seconds", type=float, default=RewardConfig().stall_seconds)
+    p.add_argument("--stall_distance", type=float, default=RewardConfig().stall_distance)
     p.add_argument("--fast_matmul", action="store_true",
                    help="Allow reduced-precision float32 matrix multiplication in learning and FK")
     p.add_argument("--iterations",type=int,default=30000)
