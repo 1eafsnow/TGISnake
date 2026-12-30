@@ -18,7 +18,8 @@ import xml.etree.ElementTree as ET
 STATE = 38
 ACTION = 6
 CONTACT = len(NAMES)
-DYN = 32
+DYN = 26  # position, local rotation, velocity/joints/belts, PI integral
+LEARNING_VERSION = "normalized_multistep_ema_v1"
 
 
 def mv(r,v):
@@ -128,7 +129,7 @@ class Geometry(nn.Module):
         ))
         # Horizontal footprint/look-ahead probes for both tracks, including
         # a little beyond each end so climbing can begin before contact.
-        reg("posture_probe", [[x, y] for x in (-0.45, 0.0, 0.45) for y in (-0.12, 0.0, 0.12)])
+        reg("posture_probe", [[x, y] for x in np.linspace(-1.2, 1.2, 17) for y in (-0.20, -0.10, 0.0, 0.10, 0.20)])
         reg("joint_pos",[attr(j,"pos","0 0 0") for j in joints])
         reg("joint_axis",[attr(j,"axis","0 0 1") for j in joints])
         points = []
@@ -233,45 +234,138 @@ def mlp(inp,out,width=256):
                          nn.Linear(width,width),nn.SiLU(),nn.Linear(width,out))
 
 
+class RunningNorm(nn.Module):
+    """Numerically stable running moments saved as regular checkpoint buffers."""
+
+    def __init__(self, dim, eps=0.01):
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(dim))
+        self.register_buffer("var", torch.ones(dim))
+        self.register_buffer("count", torch.zeros(()))
+        self.eps = eps
+
+    @torch.no_grad()
+    def update(self, values):
+        values = values.reshape(-1, values.shape[-1]).float()
+        if not len(values):
+            return
+        mean = values.mean(0)
+        var = values.var(0, unbiased=False)
+        count = self.count + len(values)
+        delta = mean - self.mean
+        self.var.copy_((self.var * self.count + var * len(values)
+                        + delta.square() * self.count * len(values) / count) / count)
+        self.mean.add_(delta * (len(values) / count))
+        self.count.copy_(count)
+
+    def std(self):
+        return (self.var + self.eps ** 2).sqrt()
+
+    def forward(self, values):
+        return ((values - self.mean) / self.std()).clamp(-10, 10)
+
+
 class Actor(nn.Module):
     def __init__(self):
         super().__init__()
-        self.net = mlp(OBS,6)
-    def forward(self,x):
-        return self.net(x).tanh()
+        self.norm = RunningNorm(OBS)
+        self.net = mlp(OBS, 6)
+        with torch.no_grad():
+            self.net[-1].weight.mul_(0.01)
+            self.net[-1].bias.zero_()
+
+    def forward(self, x):
+        return self.net(self.norm(x)).tanh()
+
+
+class Critic(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.norm = RunningNorm(OBS)
+        self.net = mlp(OBS, 1)
+
+    def forward(self, x):
+        return self.net(self.norm(x))
+
+
+@torch.no_grad()
+def update_ema(ema, actor, decay):
+    for target, source in zip(ema.parameters(), actor.parameters()):
+        target.lerp_(source, 1.0 - decay)
+    # Statistics are exact copies, never exponentially averaged twice.
+    for target, source in zip(ema.buffers(), actor.buffers()):
+        target.copy_(source)
+
+
+def require_learning_version(checkpoint):
+    if checkpoint.get("learning_version") != LEARNING_VERSION:
+        raise ValueError("Checkpoint uses an older learning architecture; start a new training run.")
+
+
+def state_delta(s, nxt):
+    r = s[:, 3:12].reshape(-1, 3, 3)
+    rn = nxt[:, 3:12].reshape(-1, 3, 3)
+    return torch.cat((nxt[:, :3] - s[:, :3], log(r.transpose(-1, -2) @ rn),
+                      nxt[:, 12:28] - s[:, 12:28], nxt[:, 34:38] - s[:, 34:38]), -1)
 
 
 class WorldModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.trunk = mlp(OBS+ACTION+CONTACT*3,256)
-        self.contact = nn.Linear(256,CONTACT*3)
+        inp = OBS + ACTION + CONTACT * 3
+        self.in_norm = RunningNorm(inp)
+        self.delta_norm = RunningNorm(DYN, eps=0.01)
+        self.trunk = mlp(inp, 256)
+        self.contact = nn.Linear(256, CONTACT * 3)
         self.ground_contact = nn.Linear(256, GROUND_GROUPS)
         nn.init.zeros_(self.ground_contact.weight)
         nn.init.zeros_(self.ground_contact.bias)
-        self.dynamics = mlp(256+CONTACT*3, STATE-6)
+        self.dynamics = mlp(256 + CONTACT * 3, DYN)
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
-    def forward(self,s,a,terrain,geometry, observation=None, remaining=None, contact_fraction=None):
+
+    def inputs(self, s, a, terrain, geometry, observation=None, remaining=None, contact_fraction=None):
         xyz = geometry.positions(s)
-        h = terrain.query(xyz[...,:2])
-        # Contact geometry uses terrain heights plus relative pad position.
-        local = xyz-s[:,None,:3]
-        geo = torch.stack((local[...,0],local[...,1],xyz[...,2]-h),-1)
+        h = terrain.query(xyz[..., :2])
+        local = xyz - s[:, None, :3]
+        geo = torch.stack((local[..., 0], local[..., 1], xyz[..., 2] - h), -1)
         if observation is None:
             observation = observe(s, terrain, geometry, remaining, contact_fraction)
-        x = self.trunk(torch.cat((observation, a, geo.flatten(1)), -1))
-        force = self.contact(x).reshape(-1,CONTACT,3)*50
-        d = self.dynamics(torch.cat((x,force.flatten(1)/50),-1))
-        r = s[:,3:12].reshape(-1,3,3)
-        # World position increment, small local rotation, all nonrotation state.
-        next_r = r@exp(d[:,3:6]*0.1)
-        nxt = torch.cat((s[:,:3]+d[:,:3]*0.1,next_r.flatten(1),s[:,12:]+d[:,6:]*0.1),-1)
-        # Filtered actions are exactly known, not learned.
+        return torch.cat((observation, a, geo.flatten(1)), -1)
+
+    def forward(self, s, a, terrain, geometry, observation=None, remaining=None, contact_fraction=None):
+        features = self.inputs(s, a, terrain, geometry, observation, remaining, contact_fraction)
+        x = self.trunk(self.in_norm(features))
+        force = self.contact(x).reshape(-1, CONTACT, 3) * 50
+        d = self.dynamics(torch.cat((x, force.flatten(1) / 50), -1))
+        d = d * self.delta_norm.std() + self.delta_norm.mean
+        r = s[:, 3:12].reshape(-1, 3, 3)
+        next_r = r @ exp(d[:, 3:6])
         filtered = filter_action(torch, s[:, 28:34], a)
-        nxt = torch.cat((nxt[:,:26],nxt[:,26:28].clamp(-TRACK_SPEED_LIMIT,TRACK_SPEED_LIMIT),filtered,nxt[:,34:].clamp(-1.0,1.0)),1)
+        nxt = torch.cat((s[:, :3] + d[:, :3], next_r.flatten(1),
+                         s[:, 12:26] + d[:, 6:20],
+                         (s[:, 26:28] + d[:, 20:22]).clamp(-TRACK_SPEED_LIMIT, TRACK_SPEED_LIMIT),
+                         filtered, (s[:, 34:38] + d[:, 22:26]).clamp(-1.0, 1.0)), -1)
         ground_force = self.ground_contact(x) * 50
         return nxt, force, ground_force
+
+
+def pitch_posture_cost(s, nxt, terrain, geometry, config):
+    # Probe the horizontal base-aligned footprint, independent of pitch
+    # articulation. Detach the terrain gate so the policy cannot exploit it.
+    with torch.no_grad():
+        r = s[:, 3:12].reshape(-1, 3, 3)
+        front = F.normalize(-r[:, :2, 0], dim=-1)
+        lateral = torch.stack((-front[:, 1], front[:, 0]), -1)
+        probe = geometry.posture_probe
+        xy = s[:, None, :2] + probe[None, :, :1] * front[:, None] + probe[None, :, 1:] * lateral[:, None]
+        height = terrain.query(xy)
+        variation = height.amax(-1) - height.amin(-1)
+        rough = ((variation - config.pitch_flat_height)
+                 / (config.pitch_rough_height - config.pitch_flat_height)).clamp(0, 1)
+        weight = 1 - (1 - config.pitch_obstacle_floor) * rough
+    pitch = nxt[:, 18:22].index_select(1, geometry.pitch_joint_indices)
+    return weight * (pitch / Q_TARGET_LIMIT).square().mean(-1)
 
 
 class RewardResult(NamedTuple):
@@ -299,6 +393,7 @@ class RewardResult(NamedTuple):
     joint_limit: torch.Tensor
     speed_mps: torch.Tensor
     inside_goal: torch.Tensor
+    pitch_posture: torch.Tensor
 
 
 def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
@@ -355,15 +450,16 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
     lateral_cost = local_v[:, 1].square()
     roll_cost = local_w[:, 0].square()
     joint_velocity_cost = dq.square().sum(-1)
+    pitch_cost = pitch_posture_cost(s, nxt, terrain, geometry, config)
     value = DT * (
         config.goal_position * pos + config.goal_heading * heading
         + config.move * move + config.stand * stand + config.face * face_score
         - config.lateral_velocity * lateral_cost - config.roll_velocity * roll_cost
         - config.action_rate * action_rate - config.power * power
         - config.joint_velocity * joint_velocity_cost - config.impact * impact
-        - config.joint_limit * joint_limit - config.unsafe * unsafe.float()
+        - config.joint_limit * joint_limit - config.pitch_posture * pitch_cost - config.unsafe * unsafe.float()
     )
     return RewardResult(value, unsafe | deadline, success, progress, base_fall, track_fall,
                         outside, unsafe, contact_timeout, contact_age, pos, heading, move,
                         stand, face_score, lateral_cost, roll_cost, action_rate, power,
-                        joint_velocity_cost, impact, joint_limit, speed, inside_goal)
+                        joint_velocity_cost, impact, joint_limit, speed, inside_goal, pitch_cost)

@@ -48,11 +48,7 @@ class TrainingStatsTests(unittest.TestCase):
         stats.record_critic(torch.tensor(6.))
         report = stats.finish_round(history, **context)
         self.assertIn("success=1/3 (33.33%) | failure=1 | timeout=1", report)
-        self.assertIn("episode_mean=-1.000000 | step_mean=-0.600000", report)
-        self.assertIn("World model: loss=4.000000 | state_mse=3.000000", report)
-        self.assertIn("Actor: loss=-2.000000 | imagined_return=2.000000", report)
-        self.assertIn("Critic: loss=6.000000", report)
-        self.assertIn("round_transitions=5", report)
+        self.assertIn("step_mean=-0.600000 | episode_mean=-1.000000", report)
         self.assertEqual(stats.world_updates, 0)
         self.assertEqual(stats.episode_returns.tolist(), [0., 0., 0.])
         # Next round has no optimizer updates; previous losses must not leak.
@@ -67,9 +63,9 @@ class TrainingStatsTests(unittest.TestCase):
         history.append(1, 3, object())
         context["round_index"] = 1
         report = stats.finish_round(history, **context)
-        self.assertIn("Run total: episodes=6 success=4/6 (66.67%)", report)
-        self.assertIn("World model: loss=N/A", report)
-        self.assertIn("round_transitions=3", report)
+        self.assertIn("total_success=4/6 (66.67%)", report)
+        self.assertNotIn("World model:", report)
+        self.assertIn("mean_peak_distance_m=", report)
 
 
     @unittest.skipIf(torch is None, "PyTorch is unavailable")
@@ -91,7 +87,7 @@ class TrainingStatsTests(unittest.TestCase):
                 move_score=torch.full_like(zero, 0.5), stand_score=done.float(),
                 speed_mps=zero, inside_goal=done, roll_cost=zero, lateral_cost=zero,
                 action_rate=zero, power=zero, joint_velocity_cost=zero, impact=zero,
-                joint_limit=zero,
+                joint_limit=zero, pitch_posture=zero,
             )
             stats.record_step(zero, active, done, done, success, torch.ones(2),
                               result=outcome, goal_station=3, progress_start=0)
@@ -103,11 +99,8 @@ class TrainingStatsTests(unittest.TestCase):
             history, round_index=0, map_seed=42, length=3, bends=0,
             fixed_map=False, iteration=0, iterations=10, phase="warmup",
         )
-        self.assertIn("base_fall=1 | track_fall=2 | success_after_contact=2", report)
         self.assertIn("failure=0", report)
-        self.assertIn("contact_step_fraction=0.750000", report)
-        self.assertIn("move_score=0.500000 | stand_score=0.500000", report)
-        self.assertIn("goal_step_fraction=0.500000", report)
+        self.assertIn("contact_timeout=0", report)
 
 
 if __name__ == "__main__":

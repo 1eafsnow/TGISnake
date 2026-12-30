@@ -79,9 +79,9 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 --arena_size、--goal_min_distance、--goal_max_distance 可调整开放地形和目标距离。保留旧模式 --terrain_mode obstacles（曲折通道+障碍）和 --terrain_mode corridor（曲折通道无障碍）。
 验证默认继承 checkpoint 中保存的地图参数（可通过 --arena_size 24 --goal_min_distance 3 --goal_max_distance 10 --obstacles 20 覆盖）。目标距离奖励与成功判定仍使用真实距离；Actor 的目标局部坐标保留 5 m 范数限幅，远处仍保留方向。开放地形还为每张地图独立生成目标最终朝向，追加朝向和触地计时观测，因此 v7 及更早 checkpoint 不兼容，必须重新训练。
 
-### 奖励与终止（ame2_goal_shell_impact_joint90_v9）
+### 奖励与终止（ame2_goal_pitch_posture_v10）
 
-完整采用用户提供的 AME2 风格目标奖励。所有权重乘以控制周期 DT=0.02 s；目标距离和指定最终朝向奖励分别只在回合最后 4 s、2 s 生效。0.5 m 目标半径内不立即结束，截止时在目标区内且没有危险状态即成功。没有原先的每步进度奖励、独立成功奖励、低重心/俯仰、履带打滑、非履带碰撞专项及 20 秒停滞终止。
+以用户提供的 AME2 风格目标奖励为基础，增加地形自适应俯仰姿态惩罚。所有权重乘以控制周期 DT=0.02 s；目标距离和指定最终朝向奖励分别只在回合最后 4 s、2 s 生效。0.5 m 目标半径内不立即结束，截止时在目标区内且没有危险状态即成功。没有原先的每步进度奖励、独立成功奖励、低重心、履带打滑、非履带碰撞专项及 20 秒停滞终止。
 
 | 项目 | 权重 | 说明 |
 |---|---:|---|
@@ -95,11 +95,12 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 | 滤波动作变化平方和 | -0.1 | 全部六电机 |
 | 机械功率 | -0.002 | 六电机估算的绝对力矩×角速度之和 |
 | 四关节角速度平方和 | -0.002 | 关节稳定 |
+| 俯仰中立姿态 | -0.75 | 两个俯仰角的归一化平方均值；随局部地形高差从100%平滑降低至15% |
 | 接触冲击 | -2 | 仅五个 collision 外壳净接触力模长超过 150 N 的部分之和 / 100；所有 pad 接触均豁免 |
 | 关节极限 | -100 | 实体关节角度绝对值超过 π/2 rad（90°）的部分平方和；软限位微小越界也计入 |
 | 危险状态 | -500 | 越界、异常高度或持续碰撞体触地超时 |
 
-v8 checkpoint 的控制和观察结构与 v9 相同，支持继续训练。验证和测试自动使用当前 90° 奖励阈值，旧 checkpoint 内的 2.95 rad 不再覆盖它。
+当前版本新增网络归一化、世界模型增量输出和 Actor EMA。v9 及之前 checkpoint 不兼容，必须重新训练。四关节控制目标和机械限位仍是 ±90°，履带速度仍为 ±20 rad/s，零输出保持零速失能。
 
 机械功率项使用现有 Newton 串级 PI 与履带速度 P 控制器的末步估算力矩，不使用参考 MuJoCo 脚本不同的控制增益。
 
@@ -123,7 +124,7 @@ Replay Buffer 对每个地图的连续转移区间保存对应 Terrain：世界�
 --max_replay_maps（默认 64）限制可保留的旧地形数量；仍受 --buffer 转移数量限制。
 尚未实现官方 SGS 地形课程。
 可先使用 --obstacles 0/4/8 降低障碍难度，再继续训练更高难度地图（模型和观察维度保持不变）。
-从 checkpoint 恢复时不恢复 replay buffer，重新采集 warmup，并从已记录 round_index 的下一张地图继续生成。控制版本和观察版本均匹配的 checkpoint 才能继续训练或验证；1020 维及更早版本 checkpoint 无法直接加载。
+从 checkpoint 恢复时不恢复 replay buffer，重新采集 warmup，并从已记录 round_index 的下一张地图继续生成。控制、观察和 learning_version 均匹配的 checkpoint 才能继续训练或验证；1020 维及更早版本 checkpoint 无法直接加载。
 
 ```bash
 python scripts/train.py --device cuda:0 --num_envs 32 --resume logs/open/latest.pt --log_dir logs/open
@@ -133,7 +134,7 @@ python scripts/validate.py --device cuda:0 --checkpoint logs/open/latest.pt --se
 默认训练完全 headless，不开启任何网页服务器或渲染。validate / play 是独立验证进程，会占用额外 GPU 仿真资源。
 正式训练默认收集前 300 步随机探索，前 300 迭代训练世界模型，再开启想象优化。
 默认每完成 100 次迭代写入 latest.pt，保存三个网络及优化器状态。可用 `--ckpt_every 500` 改为每 500 次迭代保存（必须为正整数）；最后一次迭代始终保存。继续训练时按全局迭代次数计算保存周期，每次覆盖 latest.pt，不生成额外历史文件。训练目标不是复刻官方权重格式。
-训练仅在整批并行 episode 全部结束、即将重建地图时打印一份汇总（固定地图模式则在整批重置时打印），checkpoint 保存不打印，首次构建也不打印。包含本轮和本次运行累计成功率、失败/超时、真实奖励、episode 长度、世界模型/Actor/Critic 的平均 loss、更新次数、replay 容量和采集速率。loss 按两次地图边界之间实际完成的优化更新统计（replay 可采样旧地图），没有更新的网络显示 N/A；未完成的最后一轮不打印。使用 Warp 警告级别日志，保留警告和错误。恢复运行时统计从本次启动重新累计。
+训练仅在整批并行 episode 全部结束时打印精简汇总：本轮/累计成功率、失败/超时、平均峰值进度、峰值有效推进距离、实际累计水平位移长度、终点剩余直线距离、真实每步/每回合平均 reward、平均速度、俯仰绝对角度和持续触地超时次数。不再打印各网络 loss 及详细代价列表。checkpoint 保存不打印，恢复后统计从本次启动重新累计。
 
 ## 4. Checkpoint 随机地图验证与远程网页
 
@@ -200,7 +201,7 @@ Newton 导入时移除源 XML 的 surfacevel 初始零值及 motor 节点，由�
 - 1023 维 actor 输入：29 维本体状态、986 维局部地形采样、8 维导航特征（目标局部 X/Y、目标方位 sin/cos、剩余时间比例、期望朝向 sin/cos、连续触地时间比例）。
 - 34 个机器人接触几何的世界坐标接触力作为 world model 监督标签。
 - 世界模型结合地形与机器人可微 FK，联合预测接触力及状态转移；actor/critic 通过可微想象、多步折扣回报更新。
-- 当前使用单步监督而非原 ANYmal 的多步模型训练、无动力学域随机化和完整官方 SGS，属于独立适配版。
+- 当前使用连续 8 步自回归模型监督，仍无动力学域随机化和完整官方 SGS，属于独立适配版。
 
 文件：
 ```
@@ -229,3 +230,19 @@ python -m compileall -q tgi_snake scripts tests
 
 参考：官方 https://github.com/leggedrobotics/terrain-grounded-imagination （tgi_anymal），
 Newton https://github.com/newton-physics/newton ，MuJoCo Warp https://github.com/google-deepmind/mujoco_warp 。
+
+
+## 稳定姿态训练升级（normalized_multistep_ema_v1）
+
+- 四关节目标和物理上限维持 ±90°；履带零输出仍是零速度，不增加默认前进偏置。
+- Actor 最终层权重乘 0.01、偏置置零；Actor/Critic 与世界模型输入使用在线运行均值方差。动力学输出使用归一化状态增量。
+- 世界模型默认拟合 8 步连续真实序列，同一环境 lane、同一地图及回合内链接；不足 8 步的尾部用 mask 排除，不跨终止或覆盖的数据。默认每次更新 128 条序列、每迭代 2 次更新。可用 `--wm_window`、`--wm_batch`、`--wm_batches` 调节算力开销。
+- Actor EMA 默认衰减 0.995，验证和 checkpoint 预览默认使用 EMA，`--raw_actor` 切换实时 Actor。
+- 开阔地形训练初始面向目标允许误差 ±30°，模型预训练结束后随 10000 个训练迭代线性扩大至 ±180°，仅影响初始朝向，不改变地图、障碍和目标最终朝向。参数 `--heading_start_deg`、`--heading_curriculum_iters`、`--spawn_yaw_deg` 可配置；固定地图使用最终范围且不逐轮改变朝向。验证默认从完整 ±180° 测试，可用 `--spawn_yaw_deg 30` 单独验证容易场景。
+- `--pitch_posture 0.75` 默认惩罚两个俯仰关节偏离零位的平方，在平地权重为100%，局部高差 2.5–12 cm 时线性降低至15%，仍允许越障，不设置硬性姿态门控。所有其他 AME2 项、碰撞冲击规则和触地10秒终止保留。
+- 旧 learning_version 缺失的 checkpoint 无法直接加载；请使用新日志目录重新训练。多步模型训练比原先单步开销大，可先试 `--wm_batch 64` 或 `--wm_window 4`。
+
+```bash
+python scripts/train.py --device cuda:0 --num_envs 32 --iterations 30000 --log_dir logs/posture_v10
+python scripts/validate.py --device cuda:0 --checkpoint logs/posture_v10/latest.pt --episodes 20 --port 8080
+```

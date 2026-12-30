@@ -9,7 +9,7 @@ import torch
 
 from .control import CONTROL_VERSION
 from .scan_config import observation_spec, require_observation_version
-from .learning import Actor, Geometry, Terrain, observe, reward
+from .learning import Actor, Geometry, Terrain, observe, reward, require_learning_version
 from .sim import DT, SnakeSim
 from .terrain import (DEFAULT_OBSTACLES, DEFAULT_ARENA_SIZE, DEFAULT_GOAL_MIN_DISTANCE,
                       DEFAULT_GOAL_MAX_DISTANCE, add_terrain_arguments, terrain_from_args, episode_seed)
@@ -73,6 +73,8 @@ def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", required=True)
+    p.add_argument("--raw_actor", action="store_true", help="Use current Actor instead of EMA")
+    p.add_argument("--spawn_yaw_deg", type=float, default=180.0, help="Evaluation starting heading error bound")
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=1000003, help="Independent validation seed stream")
     p.add_argument("--episodes", type=int, default=20)
@@ -97,6 +99,7 @@ def main():
     if checkpoint.get("control_version") != CONTROL_VERSION:
         raise ValueError("Checkpoint controller differs; use a checkpoint with matching controls.")
     require_observation_version(checkpoint)
+    require_learning_version(checkpoint)
     train_cfg = checkpoint.get("args", {})
     if args.physics_hz is None:
         args.physics_hz = int(train_cfg.get("physics_hz", DEFAULT_PHYSICS_HZ))
@@ -130,10 +133,12 @@ def main():
         args.episode_steps = int(train_cfg.get("episode_steps", 3500))
     if args.episodes < 1 or args.episode_steps < 1 or args.fps <= 0 or args.scan_point_size <= 0 or args.seed < 0 or args.obstacles < 0:
         p.error("Invalid episode, seed, obstacle or FPS parameter")
+    if not 0 <= args.spawn_yaw_deg <= 180:
+        p.error("spawn_yaw_deg must be in [0, 180]")
     if args.seed == train_cfg.get("seed"):
         print("WARNING: validation base seed equals training seed; maps may overlap.", flush=True)
     actor = Actor().to(args.device).eval()
-    actor.load_state_dict(checkpoint["actor"])
+    actor.load_state_dict(checkpoint["actor" if args.raw_actor else "actor_ema"])
     actor.requires_grad_(False)
     geometry = Geometry().to(args.device).eval()
     rows = []

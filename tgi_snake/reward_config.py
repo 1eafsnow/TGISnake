@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 import math
 from .control import Q_TARGET_LIMIT
 
-REWARD_VERSION = "ame2_goal_shell_impact_joint90_v9"
+REWARD_VERSION = "ame2_goal_pitch_posture_v10"
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,10 @@ class RewardConfig:
     action_rate: float = 0.1
     power: float = 0.002
     joint_velocity: float = 0.002
+    pitch_posture: float = 0.75
+    pitch_obstacle_floor: float = 0.15
+    pitch_flat_height: float = 0.025
+    pitch_rough_height: float = 0.12
     impact: float = 2.0
     impact_threshold: float = 150.0
     joint_limit: float = 100.0

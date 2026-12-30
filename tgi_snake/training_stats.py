@@ -12,63 +12,26 @@ def format_mean(value):
 
 
 def format_round_report(report):
-    rounds = report["round_index"]
     count = report["episodes"]
     successes = report["successes"]
     total = report["total_episodes"]
     total_successes = report["total_successes"]
     return "\n".join([
-        f"========== MAP ROUND {rounds} COMPLETE ==========",
-        f"Map: seed={report['map_seed']} length={report['length']:.2f}m "
-        f"bends={report['bends']} | {'fixed' if report['fixed_map'] else 'random'} "
-        f"| mode={report.get('terrain_mode', 'obstacles')} | physics={report.get('physics_hz', 1000)}Hz",
-        f"Training: iterations={report['iteration']}/{report['iterations']} "
-        f"phase={report['phase']} | elapsed={report['elapsed']:.1f}s "
-        f"(round={report['round_seconds']:.1f}s)",
-        f"Episodes: {count} | success={successes}/{count} "
-        f"({100 * successes / max(1, count):.2f}%) "
-        f"| failure={report['failures']} | timeout={report['timeouts']}",
-        f"Reasons: outside={report.get('outside', 0)} | continuous_contact={report.get('contact_timeouts', 0)} "
-        f"| unsafe_height={report.get('unsafe_height', 0)}",
-        f"Ground contact (episodes): base_fall={report.get('base_falls', 0)} "
-        f"| track_fall={report.get('track_falls', 0)} | success_after_contact={report.get('success_after_contact', 0)} "
-        f"| contact_step_fraction={format_mean(report.get('contact_step_fraction'))} "
-        f"| max_contact_seconds={format_mean(report.get('max_contact_seconds'))}",
-        f"Task: mean_peak_progress={format_mean(report.get('mean_peak_progress'))} "
+        f"========== MAP ROUND {report['round_index']} | iteration={report['iteration']}/{report['iterations']} "
+        f"| phase={report['phase']} | seed={report['map_seed']} | yaw={report.get('spawn_yaw_deg', 180):.1f}° ==========",
+        f"Task: success={successes}/{count} ({100 * successes / max(1, count):.2f}%) "
+        f"| failure={report['failures']} | timeout={report['timeouts']} "
+        f"| total_success={total_successes}/{total} ({100 * total_successes / max(1, total):.2f}%)",
+        f"Progress: mean_peak_progress={format_mean(report.get('mean_peak_progress'))} "
         f"| mean_peak_distance_m={format_mean(report.get('mean_peak_distance_m'))} "
-        f"| pos_score={format_mean(report.get('pos_score'))} "
-        f"| heading_score={format_mean(report.get('heading_score'))} "
-        f"| face_score={format_mean(report.get('face_score'))}",
-        f"Motion: move_score={format_mean(report.get('move_score'))} "
-        f"| stand_score={format_mean(report.get('stand_score'))} "
-        f"| mean_speed_mps={format_mean(report.get('mean_speed_mps'))} "
-        f"| goal_step_fraction={format_mean(report.get('goal_step_fraction'))}",
-        f"Costs: roll_cost={format_mean(report.get('roll_cost'))} "
-        f"| lateral_cost={format_mean(report.get('lateral_cost'))} "
-        f"| action_rate={format_mean(report.get('action_rate'))} "
-        f"| power_w={format_mean(report.get('power_w'))} "
-        f"| joint_velocity_cost={format_mean(report.get('joint_velocity_cost'))} "
-        f"| impact={format_mean(report.get('impact'))} "
-        f"| joint_limit={format_mean(report.get('joint_limit'))}",
-        f"Run total: episodes={total} success={total_successes}/{total} "
-        f"({100 * total_successes / max(1, total):.2f}%)",
-        f"Real reward: episode_mean={format_mean(report['episode_reward'])} "
-        f"| step_mean={format_mean(report['step_reward'])} "
-        f"| mean_episode_steps={format_mean(report['episode_steps'])}",
-        f"World model: loss={format_mean(report['world_loss'])} "
-        f"| state_mse={format_mean(report['state_loss'])} "
-        f"| normalized_force_mse={format_mean(report['force_loss'])} "
-        f"| ground_contact_mse={format_mean(report.get('ground_loss'))} "
-        f"| updates={report['world_updates']}",
-        f"Actor: loss={format_mean(report['actor_loss'])} "
-        f"| imagined_return={format_mean(report['imagined_return'])} "
-        f"| updates={report['actor_updates']}",
-        f"Critic: loss={format_mean(report['critic_loss'])} "
-        f"| updates={report['critic_updates']}",
-        f"Replay: {report['replay_size']}/{report['replay_capacity']} "
-        f"| maps={report['replay_maps']} | total_transitions={report['transitions']} "
-        f"| round_transitions={report['round_transitions']} "
-        f"| transitions/s={report['throughput']:.1f}",
+        f"| mean_travel_m={format_mean(report.get('mean_travel_m'))} "
+        f"| mean_final_goal_distance_m={format_mean(report.get('mean_final_goal_distance_m'))}",
+        f"Reward: step_mean={format_mean(report['step_reward'])} "
+        f"| episode_mean={format_mean(report['episode_reward'])}",
+        f"Motion: mean_speed_mps={format_mean(report.get('mean_speed_mps'))} "
+        f"| mean_abs_pitch_deg={format_mean(report.get('mean_abs_pitch_deg'))} "
+        f"| contact_timeout={report.get('contact_timeouts', 0)} "
+        f"| round_seconds={report['round_seconds']:.1f}",
         "================================================",
     ])
 
@@ -81,7 +44,9 @@ class TrainingStats:
         self.episode_returns = torch.zeros(num_envs, device=device)
         # Successes, failures, timeouts, return sum, length sum, step reward sum.
         self.outcomes = torch.zeros(6, device=device)
-        self.task = torch.zeros(23, device=device)
+        self.task = torch.zeros(24, device=device)
+        self.travel = torch.zeros(num_envs, device=device)
+        self.distance_totals = torch.zeros(4, device=device)
         self.max_contact_steps = torch.zeros((), device=device)
         self.base_contact_seen = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self.track_contact_seen = torch.zeros_like(self.base_contact_seen)
@@ -98,7 +63,8 @@ class TrainingStats:
         self.round_started = self.started
 
     def record_step(self, rewards, active, terminal, done, success, steps,
-                    result=None, goal_station=None, progress_start=1.15):
+                    result=None, goal_station=None, progress_start=1.15,
+                    travel_delta=None, goal_distance=None, abs_pitch_deg=None):
         torch = self.torch
         completed = active & done
         step_rewards = torch.where(active, rewards.detach(), 0.0)
@@ -112,6 +78,16 @@ class TrainingStats:
             step_rewards.sum(),
         ))
         self.episode_returns.masked_fill_(completed, 0.0)
+        if travel_delta is not None and goal_distance is not None:
+            self.travel += torch.where(active, travel_delta, 0.0)
+            self.distance_totals[:3] += torch.stack((
+                torch.where(completed, self.travel, 0.0).sum(),
+                torch.where(completed, goal_distance, 0.0).sum(),
+                completed.sum(),
+            ))
+            self.travel.masked_fill_(completed, 0.0)
+        if abs_pitch_deg is not None:
+            self.distance_totals[3] += torch.where(active, abs_pitch_deg, 0.0).sum()
         if result is not None:
             progress = ((result.progress - progress_start) / (goal_station - progress_start)).clamp(0, 1)
             self.peak_progress = torch.maximum(self.peak_progress, torch.where(active, progress, 0.0))
@@ -144,6 +120,7 @@ class TrainingStats:
                 torch.where(active, result.joint_velocity_cost, 0.0).sum(),
                 torch.where(active, result.impact, 0.0).sum(),
                 torch.where(active, result.joint_limit, 0.0).sum(),
+                torch.where(active, result.pitch_posture, 0.0).sum(),
             ))
             self.peak_progress.masked_fill_(completed, 0.0)
             self.base_contact_seen.masked_fill_(completed, False)
@@ -171,7 +148,8 @@ class TrainingStats:
         (base, track, outside, contact_timeouts, unsafe_height, peak, peak_m,
          recovered, contact_steps, pos, heading, face, move, stand, speed,
          goal_steps, roll, lateral, action_rate, power, joint_velocity,
-         impact, joint_limit) = self.task.tolist()
+         impact, joint_limit, pitch_posture) = self.task.tolist()
+        travel, final_distance, distance_count, pitch_deg = self.distance_totals.tolist()
         count = int(success + failure + timeout)
         self.total_episodes += count
         self.total_successes += int(success)
@@ -187,6 +165,9 @@ class TrainingStats:
             unsafe_height=int(unsafe_height),
             mean_peak_progress=mean_or_none(peak, count),
             mean_peak_distance_m=mean_or_none(peak_m, count),
+            mean_travel_m=mean_or_none(travel, distance_count),
+            mean_final_goal_distance_m=mean_or_none(final_distance, distance_count),
+            mean_abs_pitch_deg=mean_or_none(pitch_deg, transitions),
             success_after_contact=int(recovered),
             contact_step_fraction=mean_or_none(contact_steps, transitions),
             max_contact_seconds=float(self.max_contact_steps.item()) * DT,
@@ -204,6 +185,7 @@ class TrainingStats:
             joint_velocity_cost=mean_or_none(joint_velocity, transitions),
             impact=mean_or_none(impact, transitions),
             joint_limit=mean_or_none(joint_limit, transitions),
+            pitch_posture=mean_or_none(pitch_posture, transitions),
             episodes=count,
             successes=int(success),
             failures=int(failure),
@@ -234,6 +216,7 @@ class TrainingStats:
         )
         self.outcomes.zero_()
         self.task.zero_()
+        self.distance_totals.zero_()
         self.max_contact_steps.zero_()
         self.losses.zero_()
         self.world_updates = self.actor_updates = self.critic_updates = 0

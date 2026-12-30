@@ -34,6 +34,8 @@ def main():
     p.add_argument("--run_without_client",action="store_true",help="Do not pause physics when no browser is connected")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--checkpoint", help="Optional trained actor")
+    p.add_argument("--raw_actor", action="store_true", help="Use current Actor instead of EMA")
+    p.add_argument("--spawn_yaw_deg", type=float, default=180.0)
     mode.add_argument("--fixed_action", action="store_true", help="Use the original fixed forward test")
     p.add_argument("--random_period", type=float, default=2.5, help="Seconds between smooth random action keyframes")
     p.add_argument("--joint_range_deg", type=float, default=60.0, help="Maximum absolute random joint target, degrees")
@@ -60,6 +62,8 @@ def main():
             or not 0 <= args.speed <= TRACK_SPEED_LIMIT or args.fps <= 0 or args.scan_point_size <= 0
             or args.episode_seconds <= 0 or args.seed < 0 or args.obstacles < 0):
         p.error(f"speed must be 0–{TRACK_SPEED_LIMIT:g} rad/s and fps must be positive")
+    if not 0 <= args.spawn_yaw_deg <= 180:
+        p.error("spawn_yaw_deg must be in [0, 180]")
     if not (np.isfinite(args.random_period) and args.random_period >= 0.5 and 0 <= args.joint_range_deg <= 90):
         p.error("random_period must be at least 0.5 s and joint_range_deg must be between 0 and 90")
     try:
@@ -67,7 +71,12 @@ def main():
     except ValueError as error:
         p.error(str(error))
     import viser
-    from .learning import Actor, Terrain, Geometry, STATE, observe, reward
+    from .learning import Actor, Terrain, Geometry, STATE, observe, reward, require_learning_version
+    if checkpoint is not None:
+        if checkpoint.get("control_version") != CONTROL_VERSION:
+            raise ValueError("Checkpoint controller differs; train with the updated controller first.")
+        require_observation_version(checkpoint)
+        require_learning_version(checkpoint)
     round_index = 0
     corridor = terrain_from_args(args, args.seed if args.fixed_map else episode_seed(args.seed, round_index))
     sim = SnakeSim(corridor,1,args.device,args.nconmax,args.njmax, physics_hz=args.physics_hz)
@@ -77,10 +86,7 @@ def main():
     actor = None
     if args.checkpoint:
         actor = Actor().to(args.device).eval()
-        if checkpoint.get("control_version") != CONTROL_VERSION:
-            raise ValueError("Checkpoint controller differs; train with the updated controller first.")
-        require_observation_version(checkpoint)
-        actor.load_state_dict(checkpoint["actor"])
+        actor.load_state_dict(checkpoint["actor" if args.raw_actor else "actor_ema"])
     server = viser.ViserServer(host=args.host,port=args.port)
     server.scene.set_up_direction("+z")
     map_handles = []
@@ -173,7 +179,7 @@ def main():
     # Ground groups, shell net forces, roll, impact, contact timeout, outside.
     peaks = torch.zeros(3 + len(shells) + 4, device=args.device)
     # Weighted AME2 penalties.
-    penalties = torch.zeros(7, device=args.device)
+    penalties = torch.zeros(8, device=args.device)
     last_reward = torch.zeros(1, device=args.device)
     motion = torch.zeros(5, device=args.device)
     state = sim.state()
@@ -250,6 +256,7 @@ def main():
                     config.joint_velocity * outcome.joint_velocity_cost[0],
                     config.impact * outcome.impact[0],
                     config.joint_limit * outcome.joint_limit[0],
+                    config.pitch_posture * outcome.pitch_posture[0],
                 ))
                 # Reset at the exact control step even without connected browsers.
                 # The one scalar read is needed to stop simulation on timeout.
@@ -313,7 +320,7 @@ def main():
             for flag, label in zip(active[-4:], ["横滚速度过高", "接触冲击过大", "持续触地超时（重置）", "越界（训练会结束）"]):
                 if flag:
                     messages.append("⚠️ **" + label + "**")
-            labels = ["横向速度", "横滚角速度", "动作变化", "机械功率", "关节角速度", "接触冲击", "关节极限"]
+            labels = ["横向速度", "横滚角速度", "动作变化", "机械功率", "关节角速度", "接触冲击", "关节极限", "俯仰姿态"]
             diagnostics.content = (
                 ("\n\n".join(messages) if messages else "🟢 未触发明显异常行为") +
                 "\n\n**最新单步奖励：** " + f"{snapshot[-1]:+.4f}" +

@@ -182,7 +182,8 @@ class OpenTerrain:
     goal_radius = 0.5
 
     def __init__(self, seed=42, obstacles=DEFAULT_OBSTACLES, arena_size=DEFAULT_ARENA_SIZE,
-                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE):
+                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE,
+                 spawn_yaw_deg=180.0):
         if not (0 <= obstacles and 2.5 <= goal_min_distance <= goal_max_distance
                 and arena_size / 2 >= goal_max_distance + 0.75):
             raise ValueError("Require nonnegative obstacles, 2.5 <= goal_min <= goal_max and arena half-size >= goal_max + 0.75 m")
@@ -193,7 +194,9 @@ class OpenTerrain:
         bearing = rng.uniform(-np.pi, np.pi)
         direction = np.array([np.cos(bearing), np.sin(bearing)])
         # Independent heading: a target may be ahead, sideways or directly behind.
-        self.spawn_heading = float(rng.uniform(-np.pi, np.pi))
+        # Keep the original RNG draw so obstacle and goal locations never change.
+        independent = float(rng.uniform(-np.pi, np.pi))
+        self.spawn_heading = limit_spawn_heading(bearing, independent, spawn_yaw_deg)
         self.length = float(rng.uniform(goal_min_distance, goal_max_distance))
         self.goal = self.spawn + direction * self.length
         self.goal_station = self.length
@@ -234,9 +237,10 @@ class OpenTerrain:
 
 
 def make_terrain(mode, seed, obstacles=DEFAULT_OBSTACLES, arena_size=DEFAULT_ARENA_SIZE,
-                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE):
+                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE,
+                 spawn_yaw_deg=180.0):
     if mode == "open":
-        return OpenTerrain(seed, obstacles, arena_size, goal_min_distance, goal_max_distance)
+        return OpenTerrain(seed, obstacles, arena_size, goal_min_distance, goal_max_distance, spawn_yaw_deg)
     if mode in ("corridor", "obstacles"):
         return Corridor(seed, 0 if mode == "corridor" else obstacles)
     raise ValueError(f"Unknown terrain mode: {mode}")
@@ -249,6 +253,21 @@ def add_terrain_arguments(parser, default_mode="open", inherit=False):
     parser.add_argument("--goal_max_distance", type=float, default=None if inherit else DEFAULT_GOAL_MAX_DISTANCE)
 
 
-def terrain_from_args(args, seed):
+def limit_spawn_heading(bearing, independent, max_degrees):
+    if not np.isfinite(max_degrees) or not 0 <= max_degrees <= 180:
+        raise ValueError("spawn_yaw_deg must be in [0, 180]")
+    if max_degrees == 180:
+        return float(independent)
+    offset = (independent - bearing + np.pi) % (2 * np.pi) - np.pi
+    return float((bearing + offset * max_degrees / 180 + np.pi) % (2 * np.pi) - np.pi)
+
+
+def curriculum_yaw(iteration, start_deg, end_deg, duration):
+    fraction = min(1.0, max(0.0, iteration / max(1, duration))) if duration else 1.0
+    return start_deg + (end_deg - start_deg) * fraction
+
+
+def terrain_from_args(args, seed, spawn_yaw_deg=None):
     return make_terrain(args.terrain_mode, seed, args.obstacles, args.arena_size,
-                        args.goal_min_distance, args.goal_max_distance)
+                        args.goal_min_distance, args.goal_max_distance,
+                        getattr(args, "spawn_yaw_deg", 180.0) if spawn_yaw_deg is None else spawn_yaw_deg)
