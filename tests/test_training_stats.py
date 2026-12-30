@@ -85,14 +85,16 @@ class TrainingStatsTests(unittest.TestCase):
         def record(base, track, done, success):
             outcome = SimpleNamespace(
                 progress=zero, base_fall=torch.tensor(base), track_fall=torch.tensor(track),
-                outside=no, ground_contact_cost=zero, collision_cost=zero,
-                effort_cost=zero, slip_cost=zero, pitch_change_cost=zero, pitch_neutral_cost=zero,
-                base_height_cost=zero, base_height_m=torch.full_like(zero, 0.12),
-                move_score=torch.where(done, zero, 0.5),
-                settle_score=done.float(), speed_mps=zero, inside_goal=done,
+                outside=no, unsafe=no, contact_timeout=no,
+                contact_age=torch.ones(2, dtype=torch.long),
+                pos_score=zero, heading_score=zero, face_score=zero,
+                move_score=torch.full_like(zero, 0.5), stand_score=done.float(),
+                speed_mps=zero, inside_goal=done, roll_cost=zero, lateral_cost=zero,
+                action_rate=zero, power=zero, joint_velocity_cost=zero, impact=zero,
+                joint_limit=zero,
             )
             stats.record_step(zero, active, done, done, success, torch.ones(2),
-                              result=outcome, stuck=no, goal_station=3, progress_start=0)
+                              result=outcome, goal_station=3, progress_start=0)
             history.append(0, 2, terrain)
 
         record([True, False], [True, True], no, no)
@@ -104,8 +106,7 @@ class TrainingStatsTests(unittest.TestCase):
         self.assertIn("base_fall=1 | track_fall=2 | success_after_contact=2", report)
         self.assertIn("failure=0", report)
         self.assertIn("contact_step_fraction=0.750000", report)
-        self.assertIn("mean_base_height_m=0.120000", report)
-        self.assertIn("move_score=0.500000 | settle_score=1.000000", report)
+        self.assertIn("move_score=0.500000 | stand_score=0.500000", report)
         self.assertIn("goal_step_fraction=0.500000", report)
 
 

@@ -10,7 +10,7 @@ from .sim import DT, SnakeSim
 from .control import CONTROL_VERSION
 from .floor_contact import GROUND_GROUPS
 from .training_stats import TrainingStats
-from .reward_config import (REWARD_VERSION, RewardConfig, advance_stall, obstacle_count)
+from .reward_config import (REWARD_VERSION, RewardConfig, obstacle_count)
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 from .scan_config import OBSERVATION_VERSION, observation_spec, require_observation_version
 from .learning import Terrain, Geometry, Actor, WorldModel, mlp, OBS, STATE, CONTACT, observe, reward
@@ -24,26 +24,24 @@ class Replay:
         self.f = torch.empty((size, CONTACT, 3), device=device)
         self.ground_force = torch.empty((size, GROUND_GROUPS), device=device)
         self.remaining = torch.empty(size, device=device)
-        self.stall_reference = torch.empty(size, device=device)
-        self.stall_age = torch.empty(size, dtype=torch.long, device=device)
-        self.settle_age = torch.empty_like(self.stall_age)
+        self.contact_age = torch.empty(size, dtype=torch.long, device=device)
         self.size = size
         self.history = MapHistory(size, max_maps, seed)
 
-    def push(self, s, a, n, f, ground_force, remaining, ref, age, settle_age, indices, round_index, terrain):
+    def push(self, s, a, n, f, ground_force, remaining, contact_age, indices, round_index, terrain):
         count = len(indices)
         if not count:
             return
         idx = (torch.arange(count, device=s.device) + self.history.total) % self.size
         for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f),
-                         (self.ground_force, ground_force), (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age), (self.settle_age, settle_age)):
+                         (self.ground_force, ground_force), (self.remaining, remaining), (self.contact_age, contact_age)):
             dst[idx] = src.index_select(0, indices)
         self.history.append(round_index, count, terrain)
 
     def sample(self, batch):
         span = self.history.choose()
         i = torch.randint(span.start, span.stop, (batch,), device=self.s.device) % self.size
-        return self.s[i], self.a[i], self.n[i], self.f[i], self.ground_force[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i], self.settle_age[i]
+        return self.s[i], self.a[i], self.n[i], self.f[i], self.ground_force[i], self.remaining[i], span.terrain, self.contact_age[i]
 
 
 def optimize(loss,opt,params):
@@ -62,8 +60,8 @@ def main():
     p.add_argument("--obstacles", type=int, default=DEFAULT_OBSTACLES)
     p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ,
                    help="Physics frequency in Hz; must be a multiple of 50")
-    p.add_argument("--stall_seconds", type=float, default=RewardConfig().stall_seconds)
-    p.add_argument("--stall_distance", type=float, default=RewardConfig().stall_distance)
+    p.add_argument("--fall_seconds", type=float, default=RewardConfig().fall_seconds,
+                   help="Continuous shell-floor contact timeout in seconds")
     p.add_argument("--fast_matmul", action="store_true",
                    help="Allow reduced-precision float32 matrix multiplication in learning and FK")
     p.add_argument("--iterations",type=int,default=30000)
@@ -94,8 +92,8 @@ def main():
         p.error("--ckpt_every must be a positive integer")
     if args.seed < 0 or args.obstacles < 0:
         p.error("Seed and obstacle count must be nonnegative")
-    if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):
-        p.error("Stall time and distance must be finite and positive")
+    if not math.isfinite(args.fall_seconds) or args.fall_seconds <= 0:
+        p.error("Fall timeout must be finite and positive")
     args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
     if args.obstacles == 0 and args.terrain_mode == "obstacles":
         args.terrain_mode = "corridor"
@@ -103,7 +101,8 @@ def main():
         terrain_from_args(args, args.seed)
     except ValueError as error:
         p.error(str(error))
-    config = RewardConfig(stall_seconds=args.stall_seconds, stall_distance=args.stall_distance)
+    config = RewardConfig(fall_seconds=args.fall_seconds)
+    fall_limit = config.fall_limit(DT)
     if args.fast_matmul:
         torch.set_float32_matmul_precision("high")
     # Suppress routine Warp initialization/module-load messages, not warnings.
@@ -153,19 +152,15 @@ def main():
     s = None
     active = None
     active_indices = None
-    stall_ref = None
-    stall_age = None
-    settle_age = None
+    contact_age = None
 
     def new_round():
-        nonlocal sim, terrain, s, active, map_seed, active_indices, stall_ref, stall_age, settle_age
+        nonlocal sim, terrain, s, active, map_seed, active_indices, contact_age
         if sim is not None and args.fixed_map:
             s = sim.reset()
             active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
             active_indices = torch.arange(args.num_envs, device=dev)
-            stall_ref, _ = terrain.project(s[:, :2])
-            stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
-            settle_age = torch.zeros_like(stall_age)
+            contact_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
             return
         if sim is not None:
             # Newton's compiled MJCF contains static walls. Rebuild only at
@@ -179,15 +174,13 @@ def main():
         s = sim.state()
         active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
         active_indices = torch.arange(args.num_envs, device=dev)
-        stall_ref, _ = terrain.project(s[:, :2])
-        stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
-        settle_age = torch.zeros_like(stall_age)
+        contact_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
 
     new_round()
 
     @torch.no_grad()
     def collect(steps, random=False):
-        nonlocal s, active, round_index, active_indices, stall_ref, stall_age, settle_age
+        nonlocal s, active, round_index, active_indices, contact_age
         for _ in range(steps):
             remaining = (1 - sim.steps.float() / args.episode_steps).clamp(0, 1)
             if random:
@@ -195,27 +188,25 @@ def main():
                 a[:, [0, 5]] = 0.55+0.35*a[:, [0, 5]]
                 a[:, 1:5] *= 0.45
             else:
-                a = (actor(observe(s, terrain, geom, remaining)) +
+                a = (actor(observe(s, terrain, geom, remaining, contact_age.float() / fall_limit)) +
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            result = reward(s, nxt, a, terrain, geom, f, config, ground_force=sim.ground_force,
-                            settle_age=settle_age)
-            next_ref, next_age, stuck = advance_stall(
-                torch, result.progress, stall_ref, stall_age, result.done | (result.settle_age > 0), config, DT
-            )
-            terminal = result.done | stuck
-            rewards = result.value - config.stall_penalty * stuck.float()
-            done = terminal | (sim.steps >= args.episode_steps)
+            remaining_seconds = (args.episode_steps - sim.steps).clamp_min(0).float() * DT
+            result = reward(s, nxt, a, terrain, geom, f, config,
+                            ground_force=sim.ground_force, contact_age=contact_age,
+                            remaining_seconds=remaining_seconds)
+            terminal = result.unsafe | result.success
+            rewards = result.value
+            done = result.done
             if not (torch.isfinite(nxt.index_select(0, active_indices)).all()
                     & torch.isfinite(f.index_select(0, active_indices)).all()
                     & torch.isfinite(sim.ground_force.index_select(0, active_indices)).all()):
                 raise FloatingPointError("Non-finite Newton state")
-            replay.push(s, a, nxt, f, sim.ground_force, remaining, stall_ref, stall_age, settle_age, active_indices, round_index, terrain)
+            replay.push(s, a, nxt, f, sim.ground_force, remaining, contact_age, active_indices, round_index, terrain)
             stats.record_step(rewards, active, terminal, done, result.success, sim.steps,
-                              result=result, stuck=stuck, goal_station=terrain.goal_station, progress_start=terrain.progress_start)
-            stall_ref, stall_age = next_ref, next_age
-            settle_age = result.settle_age
+                              result=result, goal_station=terrain.goal_station, progress_start=terrain.progress_start)
+            contact_age = result.contact_age
             active = active & ~done
             active_indices = active.nonzero(as_tuple=True)[0]
             if len(active_indices) == 0:
@@ -247,8 +238,8 @@ def main():
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
-            x, a, y, f, ground_force, remaining, model_terrain, _, _, _ = replay.sample(args.batch)
-            pred, force, ground_prediction = wm(x, a, model_terrain, geom, remaining=remaining)
+            x, a, y, f, ground_force, remaining, model_terrain, model_contact_age = replay.sample(args.batch)
+            pred, force, ground_prediction = wm(x, a, model_terrain, geom, remaining=remaining, contact_fraction=model_contact_age.float() / fall_limit)
             state_loss = (pred - y).square().mean()
             force_loss = ((force - f) / 50).square().mean()
             ground_loss = ((ground_prediction - ground_force) / 50).square().mean()
@@ -256,30 +247,32 @@ def main():
             optimize(loss, ow, wm.parameters())
             stats.record_world(loss, state_loss, force_loss, ground_loss)
         if it >= args.model_only:
-            x, _, _, _, _, remaining, imag_terrain, imag_ref, imag_age, imag_settle_age = replay.sample(args.batch)
+            x, _, _, _, _, remaining, imag_terrain, imag_contact_age = replay.sample(args.batch)
             wm.requires_grad_(False)
             critic.requires_grad_(False)
             alive = torch.ones(len(x),device=dev)
             rs,vs,masks,continuations,obs = [],[],[],[],[]
-            ob = observe(x, imag_terrain, geom, remaining)
+            ob = observe(x, imag_terrain, geom, remaining, imag_contact_age.float() / fall_limit)
             for t in range(args.horizon):
                 a = actor(ob)
                 y, predicted_force, predicted_ground = wm(x, a, imag_terrain, geom, observation=ob)
-                result = reward(x, y, a, imag_terrain, geom, predicted_force, config,
-                                ground_force=predicted_ground, settle_age=imag_settle_age)
-                imag_ref, imag_age, stuck = advance_stall(
-                    torch, result.progress, imag_ref, imag_age, result.done | (result.settle_age > 0), config, DT
-                )
-                imag_settle_age = result.settle_age
-                r = result.value - config.stall_penalty * stuck.float()
-                done = result.done | stuck | (remaining <= 1 / args.episode_steps + 1e-7)
+                # Replay stores the pre-step normalized clock. Use the
+                # post-step time in seconds, including an exact deadline.
+                deadline = remaining <= 1 / args.episode_steps + 1e-7
                 remaining = (remaining - 1 / args.episode_steps).clamp_min(0)
+                remaining = torch.where(deadline, 0.0, remaining)
+                result = reward(x, y, a, imag_terrain, geom, predicted_force, config,
+                                ground_force=predicted_ground, contact_age=imag_contact_age,
+                                remaining_seconds=remaining * args.episode_steps * DT)
+                imag_contact_age = result.contact_age
+                r = result.value
+                done = result.done
                 obs.append(ob)
                 rs.append(r)
                 masks.append(alive)
                 alive = alive*(~done)
                 continuations.append(alive)
-                next_ob = observe(y, imag_terrain, geom, remaining)
+                next_ob = observe(y, imag_terrain, geom, remaining, imag_contact_age.float() / fall_limit)
                 vs.append(critic(next_ob).squeeze(-1) * alive)
                 x = torch.where(alive[:, None].bool(), y, x)
                 ob = torch.where(alive[:, None].bool(), next_ob, ob)

@@ -25,7 +25,7 @@ class ScanViewTests(unittest.TestCase):
     def test_grid_extent_and_spacing(self):
         points = scan_grid()
         self.assertEqual(points.shape, (493, 3))
-        self.assertEqual(OBS, 1020)
+        self.assertEqual(OBS, 1023)
         x, y = np.unique(points[:, 0]), np.unique(points[:, 1])
         self.assertEqual((len(x), len(y)), (29, 17))
         np.testing.assert_allclose([x[0], x[-1], y[0], y[-1]], [-0.7, 0.7, -0.4, 0.4])
@@ -53,7 +53,8 @@ class ScanViewTests(unittest.TestCase):
         s[0, 3:12] = torch.eye(3).flatten()
         terrain = SimpleNamespace(
             query=lambda xy: xy[..., 0] * 0.1 + xy[..., 1] * 0.05,
-            lookahead=lambda xy: xy,
+            goal=torch.tensor([1.0, 2.0]),
+            goal_direction=torch.tensor([1.0, 0.0]),
             project=lambda xy: (torch.zeros(len(xy)), torch.zeros(len(xy))),
             goal_station=10.0,
         )
@@ -62,11 +63,13 @@ class ScanViewTests(unittest.TestCase):
         _, _, _, centers = geometry.kinematics(s, return_body_positions=True)
         centers = centers[:, geometry.track_bodies]
         torch.testing.assert_close(xy.reshape(1, 2, SCAN_PER_TRACK, 2).mean(2), centers[..., :2])
-        obs = observe(s, terrain, geometry, torch.tensor([0.5]))
+        obs = observe(s, terrain, geometry, torch.tensor([0.5]), torch.tensor([0.25]))
         self.assertEqual(tuple(obs.shape), (1, OBS))
         expected = (h.reshape(1, 2, SCAN_PER_TRACK) - centers[..., 2:3]).flatten(1)
         torch.testing.assert_close(obs[:, PROPRIO_DIM:PROPRIO_DIM+SCAN_COUNT], expected)
-        self.assertEqual(float(obs[0, -1]), 0.5)
+        self.assertEqual(float(obs[0, -4]), 0.5)
+        self.assertEqual(float(obs[0, -2]), -1.0)
+        self.assertEqual(float(obs[0, -1]), 0.25)
         moved = s.clone()
         moved[:, 18] = 0.5
         xy_moved, _, _, _ = terrain_scan(moved, terrain, geometry)

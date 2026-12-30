@@ -13,7 +13,7 @@ from .learning import Actor, Geometry, Terrain, observe, reward
 from .sim import DT, SnakeSim
 from .terrain import (DEFAULT_OBSTACLES, DEFAULT_ARENA_SIZE, DEFAULT_GOAL_MIN_DISTANCE,
                       DEFAULT_GOAL_MAX_DISTANCE, add_terrain_arguments, terrain_from_args, episode_seed)
-from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
+from .reward_config import REWARD_VERSION, RewardConfig, obstacle_count
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
 
@@ -31,7 +31,7 @@ def summarize(rows):
         "track_contact_episodes": sum(bool(r.get("track_contact")) for r in completed),
         "success_after_contact": sum(bool(r.get("base_contact") or r.get("track_contact")) for r in successes),
         "failures": {reason: sum(r["result"] == reason for r in rows)
-                     for reason in ("timeout", "outside", "stuck", "nonfinite", "skipped")},
+                     for reason in ("timeout", "outside", "contact_timeout", "unsafe_height", "nonfinite", "skipped")},
     }
 
 
@@ -45,27 +45,28 @@ def save_report(path, args, rows):
     tmp.replace(path)
 
 
-def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, state, rows, result=None, base_contact=False, track_contact=False):
+def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, state, rows, result=None, base_contact=False, track_contact=False, contact_seconds=0.0):
     stats = summarize(rows)
     total = corridor.goal_station-corridor.progress_start
     fraction = np.clip((progress-corridor.progress_start)/total, 0, 1)
     peak = np.clip((max_progress-corridor.progress_start)/total, 0, 1)
     result_text = {
         None: "运行中", "success": "成功", "timeout": "超时",
-        "outside": "离开训练区域", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
+        "outside": "离开训练区域", "contact_timeout": "持续触地超时", "unsafe_height": "高度异常", "nonfinite": "仿真异常", "skipped": "手动跳过"
     }[result]
     return (
         f"**验证：** {episode+1}/{args.episodes} · {result_text}\n\n"
         f"**地图种子：** {seed} · 弯道 {len(corridor.headings)-1} 个\n\n"
         f"**时间：** {elapsed:.2f} / {args.episode_steps*DT:.2f} s\n\n"
         f"**当前进度：** {fraction:.1%} · 最远 {peak:.1%}\n\n"
-        f"**目标距离：** {np.linalg.norm(state[:2] - corridor.goal):.2f} m\n\n"
+        f"**目标距离：** {np.linalg.norm(state[:2] - corridor.goal):.2f} m · **目标朝向：** {np.rad2deg(corridor.goal_heading):+.1f}°\n\n"
+        f"**连续触地：** {contact_seconds:.2f}/{args.fall_seconds:.2f} s\n\n"
         f"**实际履带转速：** {state[26]:.2f}, {state[27]:.2f} rad/s\n\n"
         f"**成功率：** {stats['successes']}/{stats['completed']} "
         f"({stats['success_rate']:.1%})\n\n"
-        f"**本轮碰撞体触地：** 机身/连杆 {'是' if base_contact else '否'} · 履带 {'是' if track_contact else '否'}（不终止）\n\n"
+        f"**本轮碰撞体触地：** 机身/连杆 {'是' if base_contact else '否'} · 履带 {'是' if track_contact else '否'}（短时不终止）\n\n"
         f"超时 {stats['failures']['timeout']} · 越界 {stats['failures']['outside']} · "
-        f"停滞 {stats['failures']['stuck']}"
+        f"持续触地超时 {stats['failures']['contact_timeout']} · 高度异常 {stats['failures']['unsafe_height']}"
     )
 
 
@@ -77,8 +78,7 @@ def main():
     p.add_argument("--episodes", type=int, default=20)
     add_terrain_arguments(p, default_mode=None, inherit=True)
     p.add_argument("--obstacles", type=int, default=None)
-    p.add_argument("--stall_seconds", type=float, default=None)
-    p.add_argument("--stall_distance", type=float, default=None)
+    p.add_argument("--fall_seconds", type=float, default=None)
     p.add_argument("--episode_steps", type=int, default=None)
     p.add_argument("--physics_hz", type=int, default=None, help="Default: checkpoint frequency or 1000")
     p.add_argument("--host", default="0.0.0.0")
@@ -119,18 +119,12 @@ def main():
                           ("goal_max_distance", DEFAULT_GOAL_MAX_DISTANCE)):
         if getattr(args, name) is None:
             setattr(args, name, train_cfg.get(name, default))
-    if args.stall_seconds is None:
-        args.stall_seconds = float(saved_rewards.get("stall_seconds", RewardConfig().stall_seconds)
-                                   if checkpoint.get("reward_version") in (REWARD_VERSION, "open_goal_ground_contact_posture_v6")
-                                   else RewardConfig().stall_seconds)
-    if args.stall_distance is None:
-        args.stall_distance = float(saved_rewards.get("stall_distance", 0.10))
-    if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):
-        p.error("Stall parameters must be finite and positive")
-    config = RewardConfig(**{**saved_rewards, "stall_seconds": args.stall_seconds,
-                             "stall_distance": args.stall_distance})
-    if checkpoint.get("reward_version") != REWARD_VERSION:
-        print("WARNING: checkpoint predates the new reward; evaluation uses the new terminal conditions.", flush=True)
+    if args.fall_seconds is None:
+        args.fall_seconds = float(saved_rewards.get("fall_seconds", RewardConfig().fall_seconds))
+    if not math.isfinite(args.fall_seconds) or args.fall_seconds <= 0:
+        p.error("Fall timeout must be finite and positive")
+    config = RewardConfig(**{**saved_rewards, "fall_seconds": args.fall_seconds})
+    fall_limit = config.fall_limit(DT)
     if args.episode_steps is None:
         args.episode_steps = int(train_cfg.get("episode_steps", 3500))
     if args.episodes < 1 or args.episode_steps < 1 or args.fps <= 0 or args.scan_point_size <= 0 or args.seed < 0 or args.obstacles < 0:
@@ -158,10 +152,10 @@ def main():
             sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax, physics_hz=args.physics_hz)
             try:
                 s = sim.state()
-                stall_ref, _ = terrain.project(s[:, :2])
-                stall_age = torch.zeros(1, dtype=torch.long, device=args.device)
-                settle_age = torch.zeros_like(stall_age)
-                progress = max_progress = float(stall_ref[0])
+                progress = max_progress = float(terrain.project(s[:, :2])[0][0])
+                contact_age = torch.zeros(1, dtype=torch.long, device=args.device)
+                max_contact_steps = 0
+                age = 0
                 total = corridor.goal_station - corridor.progress_start
                 result = "timeout"
                 base_contact = track_contact = False
@@ -172,7 +166,7 @@ def main():
                     viewer.skip.clear()
                     viewer.set_map(corridor, terrain, geometry)
                     viewer.update(sim, status_text(episode, args, seed, elapsed, progress,
-                                                   max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
+                                                   max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact, contact_seconds=age * DT))
                 deadline = time.monotonic()
                 next_frame = deadline
                 step = 0
@@ -186,36 +180,38 @@ def main():
                         )):
                             if viewer.connected() and time.monotonic() >= next_frame:
                                 viewer.update(sim, status_text(episode, args, seed, elapsed, progress,
-                                                               max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
+                                                               max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact, contact_seconds=age * DT))
                                 next_frame = time.monotonic() + 1/args.fps
                             time.sleep(0.05)
                             deadline = time.monotonic()
                             continue
-                        a = actor(observe(s, terrain, geometry, torch.full_like(s[:, 0], 1 - step / args.episode_steps)))
+                        a = actor(observe(s, terrain, geometry, torch.full_like(s[:, 0], 1 - step / args.episode_steps),
+                                          contact_age.float() / fall_limit))
                         nxt, force = sim.step(a)
                         step += 1
                         elapsed = step*DT
                         if not (torch.isfinite(nxt).all() & torch.isfinite(force).all() & torch.isfinite(sim.ground_force).all()):
                             result = "nonfinite"
                             break
-                        outcome = reward(s, nxt, a, terrain, geometry, force, config, ground_force=sim.ground_force,
-                                         settle_age=settle_age)
-                        settle_age = outcome.settle_age
-                        stall_ref, stall_age, stuck = advance_stall(
-                            torch, outcome.progress, stall_ref, stall_age, outcome.done | (settle_age > 0), config, DT
-                        )
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config,
+                                         ground_force=sim.ground_force, contact_age=contact_age,
+                                         remaining_seconds=torch.full_like(s[:, 0], (args.episode_steps - step) * DT))
+                        contact_age = outcome.contact_age
                         s = nxt
                         # Transfer the progress and terminal diagnostics once.
-                        progress, success, base_fall, track_fall, outside, stalled = torch.stack((
+                        progress, success, base_fall, track_fall, outside, contact_timeout, unsafe, age = torch.stack((
                             outcome.progress[0], outcome.success[0], outcome.base_fall[0],
-                            outcome.track_fall[0], outcome.outside[0], stuck[0],
+                            outcome.track_fall[0], outcome.outside[0], outcome.contact_timeout[0],
+                            outcome.unsafe[0], contact_age[0],
                         )).tolist()
+                        max_contact_steps = max(max_contact_steps, int(age))
                         max_progress = max(max_progress, progress)
                         base_contact |= bool(base_fall)
                         track_contact |= bool(track_fall)
                         contact_steps += int(bool(base_fall or track_fall))
-                        if success or outside or stalled:
-                            result = ("success" if success else "outside" if outside else "stuck")
+                        if success or unsafe:
+                            result = ("success" if success else "outside" if outside
+                                      else "contact_timeout" if contact_timeout else "unsafe_height")
                             break
                         if viewer:
                             now = time.monotonic()
@@ -223,7 +219,7 @@ def main():
                                 terminal_state = s[0].cpu().numpy()
                                 viewer.update(sim, status_text(episode, args, seed, elapsed,
                                                                progress, max_progress, corridor,
-                                                               terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
+                                                               terminal_state, rows, base_contact=base_contact, track_contact=track_contact, contact_seconds=age * DT))
                                 next_frame = now+1/args.fps
                             deadline = max(deadline+DT, time.monotonic())
                             time.sleep(max(0.0, deadline-time.monotonic()))
@@ -234,6 +230,8 @@ def main():
                     "seconds": elapsed, "steps": step, "corridor_length_m": corridor.length,
                     "bends": len(corridor.headings)-1,
                     "goal_distance_m": float(np.linalg.norm(terminal_state[:2] - corridor.goal)),
+                    "max_contact_seconds": max_contact_steps * DT,
+                    "goal_heading_rad": corridor.goal_heading,
                     "terrain_mode": args.terrain_mode,
                     "base_contact": base_contact, "track_contact": track_contact,
                     "contact_steps": contact_steps,
@@ -245,7 +243,7 @@ def main():
                 print(json.dumps(row, ensure_ascii=False), flush=True)
                 if viewer:
                     message = status_text(episode, args, seed, elapsed, progress, max_progress,
-                                          corridor, terminal_state, rows, result, base_contact, track_contact)
+                                          corridor, terminal_state, rows, result, base_contact, track_contact, age * DT)
                     if result != "nonfinite":
                         viewer.update(sim, message)
                     else:

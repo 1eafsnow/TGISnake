@@ -9,9 +9,9 @@ SCAN_LATERAL_COUNT = round(SCAN_WIDTH / SCAN_SPACING) + 1
 SCAN_PER_TRACK = SCAN_LONGITUDINAL_COUNT * SCAN_LATERAL_COUNT
 SCAN_COUNT = 2 * SCAN_PER_TRACK
 PROPRIO_DIM = 29
-NAV_DIM = 5
+NAV_DIM = 8
 OBS = PROPRIO_DIM + SCAN_COUNT + NAV_DIM
-OBSERVATION_VERSION = "track_local_29x17x2_goal_v3"
+OBSERVATION_VERSION = "track_local_29x17x2_ame2_heading_contact_v4"
 
 
 def scan_grid():
@@ -34,7 +34,8 @@ def observation_spec():
         "points_per_track": SCAN_PER_TRACK,
         "scan_count": SCAN_COUNT,
         "obs_dim": OBS,
-        "goal_features": ["local_forward_m", "local_left_m", "bearing_sin", "bearing_cos", "remaining_fraction"],
+        "goal_features": ["local_forward_m", "local_left_m", "bearing_sin", "bearing_cos", "remaining_fraction",
+                          "desired_heading_sin", "desired_heading_cos", "floor_contact_fraction"],
     }
 
 

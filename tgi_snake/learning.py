@@ -7,10 +7,9 @@ from .model import BODIES, JOINTS, SOURCE
 from .sim import GEOMS, NAMES, DT
 from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
-    POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
+    POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, TRACK_KP, TRACK_TORQUE_LIMIT, filter_action,
 )
-from .reward_config import (RewardConfig, ground_contact_cost, posture_costs,
-                            motion_rewards, advance_settle)
+from .reward_config import RewardConfig, advance_contact, goal_scores
 from .floor_contact import GROUND_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
@@ -56,6 +55,9 @@ class Terrain(nn.Module):
         self.register_buffer("points",torch.tensor(corridor.points,dtype=torch.float32))
         self.register_buffer("stations",torch.tensor(corridor.stations,dtype=torch.float32))
         self.register_buffer("goal",torch.tensor(corridor.goal,dtype=torch.float32))
+        self.register_buffer("goal_direction", torch.tensor(
+            [np.cos(corridor.goal_heading), np.sin(corridor.goal_heading)], dtype=torch.float32))
+
         self.goal_station = corridor.goal_station
         self.progress_start = corridor.progress_start
         self.is_open = corridor.is_open
@@ -203,20 +205,24 @@ def terrain_scan(s, terrain, geometry, relative=False):
     return xy.flatten(1, 2), height.flatten(1, 2), front, side
 
 
-def observe(s, terrain, geometry, remaining=None):
+def observe(s, terrain, geometry, remaining=None, contact_fraction=None):
     r = s[:, 3:12].reshape(-1, 3, 3)
     rt = r.transpose(-1, -2)
     local = torch.cat((r[:, 2, :], mv(rt, s[:, 12:15]), mv(rt, s[:, 15:18]), s[:, 18:]), -1)
     _, height, front, side = terrain_scan(s, terrain, geometry, relative=True)
-    delta = terrain.lookahead(s[:, :2]) - s[:, :2]
+    delta = terrain.goal - s[:, :2]
     distance = torch.sqrt(delta.square().sum(-1) + 1e-8)
     unit = delta / distance[:, None]
     clipped = unit * distance.clamp_max(5.0)[:, None]
     if remaining is None:
         remaining = torch.ones_like(distance)
+    if contact_fraction is None:
+        contact_fraction = torch.zeros_like(distance)
+    desired = terrain.goal_direction
     goal_features = torch.stack(((clipped * front).sum(-1), (clipped * side).sum(-1),
                                  (unit * side).sum(-1), (unit * front).sum(-1),
-                                 remaining.clamp(0, 1)), -1)
+                                 remaining.clamp(0, 1), (desired * side).sum(-1),
+                                 (desired * front).sum(-1), contact_fraction.clamp(0, 1)), -1)
     return torch.cat((local, height, goal_features), -1)
 
 
@@ -244,14 +250,14 @@ class WorldModel(nn.Module):
         self.dynamics = mlp(256+CONTACT*3, STATE-6)
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
-    def forward(self,s,a,terrain,geometry, observation=None, remaining=None):
+    def forward(self,s,a,terrain,geometry, observation=None, remaining=None, contact_fraction=None):
         xyz = geometry.positions(s)
         h = terrain.query(xyz[...,:2])
         # Contact geometry uses terrain heights plus relative pad position.
         local = xyz-s[:,None,:3]
         geo = torch.stack((local[...,0],local[...,1],xyz[...,2]-h),-1)
         if observation is None:
-            observation = observe(s, terrain, geometry, remaining)
+            observation = observe(s, terrain, geometry, remaining, contact_fraction)
         x = self.trunk(torch.cat((observation, a, geo.flatten(1)), -1))
         force = self.contact(x).reshape(-1,CONTACT,3)*50
         d = self.dynamics(torch.cat((x,force.flatten(1)/50),-1))
@@ -274,119 +280,87 @@ class RewardResult(NamedTuple):
     base_fall: torch.Tensor
     track_fall: torch.Tensor
     outside: torch.Tensor
-    ground_contact_cost: torch.Tensor
-    collision_cost: torch.Tensor
-    effort_cost: torch.Tensor
-    slip_cost: torch.Tensor
-    pitch_change_cost: torch.Tensor
-    pitch_neutral_cost: torch.Tensor
-    base_height_cost: torch.Tensor
-    base_height_m: torch.Tensor
+    unsafe: torch.Tensor
+    contact_timeout: torch.Tensor
+    contact_age: torch.Tensor
+    pos_score: torch.Tensor
+    heading_score: torch.Tensor
     move_score: torch.Tensor
-    settle_score: torch.Tensor
+    stand_score: torch.Tensor
+    face_score: torch.Tensor
+    lateral_cost: torch.Tensor
+    roll_cost: torch.Tensor
+    action_rate: torch.Tensor
+    power: torch.Tensor
+    joint_velocity_cost: torch.Tensor
+    impact: torch.Tensor
+    joint_limit: torch.Tensor
     speed_mps: torch.Tensor
     inside_goal: torch.Tensor
-    settle_age: torch.Tensor
 
 
-def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground_force, settle_age):
-    """Same differentiable reward for measured and predicted contact forces."""
-    old_points = geometry.positions(s)
-    points, body_r, geom_r, body_p = geometry.kinematics(nxt, return_body_positions=True)
-    station, lateral = terrain.project(torch.stack((s[:, :2], nxt[:, :2]), 1))
-    p0, p1 = station[:, 0], station[:, 1]
-    dist = lateral[:, 1]
-    delta = terrain.goal - nxt[:, :2]
-    end = torch.sqrt(delta.square().sum(-1) + 1e-8)
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
+           ground_force, contact_age, remaining_seconds):
+    """Reference AME2 reward, with delayed shell-floor contact termination."""
+    p = nxt[:, :3]
+    rotation = nxt[:, 3:12].reshape(-1, 3, 3)
+    v, w = nxt[:, 12:15], nxt[:, 15:18]
+    q, dq = nxt[:, 18:22], nxt[:, 22:26]
+    omega, filtered = nxt[:, 26:28], nxt[:, 28:34]
+    delta = terrain.goal - p[:, :2]
+    distance = torch.linalg.vector_norm(delta, dim=-1)
+    direction = F.normalize(delta, dim=-1, eps=1e-6)
+    forward = F.normalize(-rotation[:, :2, 0], dim=-1, eps=1e-6)
+    face = (forward * direction).sum(-1)
+    head = (forward * terrain.goal_direction).sum(-1)
+    speed = torch.linalg.vector_norm(v[:, :2], dim=-1)
+    moving_cos = (v[:, :2] * direction).sum(-1) / speed.clamp_min(1e-4)
+    pos, heading, move, stand, face_score = goal_scores(
+        torch, distance, face, head, speed, moving_cos, w.square().sum(-1),
+        rotation[:, 2, 2], remaining_seconds, config
+    )
+    local_v = mv(rotation.transpose(-1, -2), v)
+    local_w = mv(rotation.transpose(-1, -2), w)
+    progress, lateral = terrain.project(p[:, :2])
     if terrain.is_open:
-        radius = config.goal_radius
-        inside_goal = end <= radius
-        outside = ((nxt[:, :2] < terrain.arena_bounds[0]) |
-                   (nxt[:, :2] > terrain.arena_bounds[1])).any(-1)
-        facing = F.normalize(-nxt[:, 3:12].reshape(-1, 3, 3)[:, :2, 0], dim=-1)
-        far = torch.sigmoid((end - config.goal_radius) / 0.05)
-        goal_bonus = DT * (config.goal_proximity / (1 + 0.25 * end.square())
-                           + config.goal_facing * far * (facing * delta / end[:, None]).sum(-1))
+        outside = ((p[:, :2] < terrain.arena_bounds[0] + 1.0) |
+                   (p[:, :2] > terrain.arena_bounds[1] - 1.0)).any(-1)
     else:
-        radius = 0.35
-        inside_goal = (p1 >= terrain.goal_station - 0.15) & (end < radius)
-        outside = dist > 0.7
-        goal_bonus = torch.zeros_like(end)
-    ground_cost, base_fall, track_fall = ground_contact_cost(torch, ground_force, config)
-    # Grounded shells are a cost, never a terminal condition.
-    failure = outside
-    inside_goal = inside_goal & ~failure
-    direction = delta if terrain.is_open else terrain.lookahead(nxt[:, :2], p1) - nxt[:, :2]
-    move_score, settle_score, stopped = motion_rewards(
-        torch, nxt[:, 12:15], nxt[:, 15:18], nxt[:, 22:26],
-        TRACK_RADIUS * nxt[:, 26:28], direction, end, radius, config
+        outside = lateral > 0.7
+    contact_age, base_fall, track_fall, contact_timeout = advance_contact(
+        torch, ground_force, contact_age, config, DT
     )
-    move_score = torch.where(failure | inside_goal, 0.0, move_score)
-    settle_score = torch.where(inside_goal, settle_score, 0.0)
-    settle_age, success = advance_settle(torch, inside_goal, stopped, settle_age, config, DT)
-    motion_bonus = DT * (config.move_reward * move_score + config.settle_reward * settle_score)
+    clear = p[:, 2] - terrain.query(p[:, :2])
+    # No angle-based fall termination. Keep reference non-fall safety bounds.
+    unsafe = outside | (p[:, 2] < -0.28) | (clear > 1.7) | contact_timeout
+    deadline = remaining_seconds <= 1e-5
+    inside_goal = distance < config.goal_radius
+    success = deadline & inside_goal & ~unsafe
 
-
-    # The force label is per-geometry mean net force in world coordinates.
-    # base_link_pad is an intentional support, not a shell collision.
-    magnitude = torch.linalg.vector_norm(force, dim=-1)
-    collision = ((magnitude[:, geometry.nontrack_indices] - config.contact_force_deadband)
-                 .clamp_min(0).sum(-1) / config.contact_force_scale).clamp_max(3.0)
-
-    # Reconstruct the saturated PI output from the end-of-step controller
-    # state. This is an effort proxy, not integrated electrical energy.
-    desired_q = nxt[:, 29:33] * Q_TARGET_LIMIT
-    desired_dq = (POSITION_KP * (desired_q - nxt[:, 18:22])).clamp(
-        -JOINT_SPEED_LIMIT, JOINT_SPEED_LIMIT
-    )
-    torque = (VELOCITY_KP * (desired_dq - nxt[:, 22:26])
+    # Use the existing Newton controller instead of the reference PD gains.
+    action_rate = (filtered - s[:, 28:34]).square().sum(-1)
+    desired_q = filtered[:, 1:5] * Q_TARGET_LIMIT
+    desired_dq = (POSITION_KP * (desired_q - q)).clamp(-JOINT_SPEED_LIMIT, JOINT_SPEED_LIMIT)
+    torque = (VELOCITY_KP * (desired_dq - dq)
               + nxt[:, 34:38] * JOINT_TORQUE_LIMIT).clamp(-JOINT_TORQUE_LIMIT, JOINT_TORQUE_LIMIT)
-    effort = (torque / JOINT_TORQUE_LIMIT).square().mean(-1)
-
-    # The moving surface runs along each pad's local +X. Ground-relative
-    # tangential velocity is pad-point motion plus belt surface velocity.
-    pad = geometry.pad_indices
-    axis = mv(geom_r[:, pad], geometry.pad_axes)
-    point_velocity = (points[:, pad] - old_points[:, pad]) / DT
-    tangential = (point_velocity * axis).sum(-1)
-    belt_velocity = TRACK_RADIUS * nxt[:, 26:28][:, geometry.pad_belts]
-    contact_weight = (magnitude[:, pad].detach() / config.slip_contact_scale).clamp(0, 1)
-    slip = (((tangential + belt_velocity) / (TRACK_RADIUS * TRACK_SPEED_LIMIT))
-            .square().clamp_max(4.0) * contact_weight).sum(-1) / contact_weight.sum(-1).clamp_min(1.0)
-
-    # Use small terrain probes around each articulated track and the base.
-    # Derive height from the inertial COM, relative to the terrain under it.
-    com = body_p[:, 0] + mv(body_r[:, 0], geometry.base_com)
-    centers = body_p[:, geometry.track_bodies, :2]
-    rotations = body_r[:, geometry.track_bodies]
-    axis = rotations[..., :2, 0]
-    lateral_axis = rotations[..., :2, 1]
-    fallback = torch.stack((lateral_axis[..., 1], -lateral_axis[..., 0]), -1)
-    axis = F.normalize(torch.where(axis.norm(dim=-1, keepdim=True) > 0.05, axis, fallback), dim=-1)
-    side = torch.stack((-axis[..., 1], axis[..., 0]), -1)
-    probe = geometry.posture_probe
-    xy = (centers[:, :, None] + axis[:, :, None] * probe[None, None, :, 0:1]
-          + side[:, :, None] * probe[None, None, :, 1:2])
-    heights = terrain.query(torch.cat((com[:, None, :2], xy.flatten(1, 2)), dim=1))
-    base_height = com[:, 2] - heights[:, 0]
-    # Stop gradients through the terrain-dependent relief weight: avoid
-    # rewarding movement toward an obstacle solely to reduce posture costs.
-    roughness = (heights.amax(-1) - heights.amin(-1)).detach()
-    pitch = geometry.pitch_joint_indices
-    pitch_delta = (a - s[:, 28:34])[:, 1:5].index_select(1, pitch)
-    pitch_angles = nxt[:, 18:22].index_select(1, pitch)
-    pitch_change, pitch_neutral, height_cost = posture_costs(
-        torch, pitch_delta, pitch_angles, base_height, roughness, config, Q_TARGET_LIMIT
+    belt_target = filtered[:, [0, 5]] * TRACK_SPEED_LIMIT
+    belt_torque = (TRACK_KP * (belt_target - omega)).clamp(-TRACK_TORQUE_LIMIT, TRACK_TORQUE_LIMIT)
+    belt_torque = torch.where(belt_target != 0.0, belt_torque, 0.0)
+    power = (torque * dq).abs().sum(-1) + (belt_torque * omega).abs().sum(-1)
+    impact = torch.relu(torch.linalg.vector_norm(force, dim=-1) - config.impact_threshold).sum(-1) / 100
+    joint_limit = torch.relu(q.abs() - config.joint_limit_threshold).square().sum(-1)
+    lateral_cost = local_v[:, 1].square()
+    roll_cost = local_w[:, 0].square()
+    joint_velocity_cost = dq.square().sum(-1)
+    value = DT * (
+        config.goal_position * pos + config.goal_heading * heading
+        + config.move * move + config.stand * stand + config.face * face_score
+        - config.lateral_velocity * lateral_cost - config.roll_velocity * roll_cost
+        - config.action_rate * action_rate - config.power * power
+        - config.joint_velocity * joint_velocity_cost - config.impact * impact
+        - config.joint_limit * joint_limit - config.unsafe * unsafe.float()
     )
-
-    value = (config.progress * (p1 - p0) - config.time + goal_bonus + motion_bonus
-             - config.action * a.square().mean(-1)
-             - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
-             - config.ground_contact * ground_cost - config.nontrack_contact * collision
-             - config.joint_effort * effort - config.belt_slip * slip
-             - config.pitch_change * pitch_change - config.pitch_neutral * pitch_neutral
-             - config.base_height * height_cost
-             + config.success * success.float() - config.failure * failure.float())
-    return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        ground_cost, collision, effort, slip, pitch_change, pitch_neutral, height_cost, base_height,
-                        move_score, settle_score, nxt[:, 12:14].norm(dim=-1), inside_goal, settle_age)
+    return RewardResult(value, unsafe | deadline, success, progress, base_fall, track_fall,
+                        outside, unsafe, contact_timeout, contact_age, pos, heading, move,
+                        stand, face_score, lateral_cost, roll_cost, action_rate, power,
+                        joint_velocity_cost, impact, joint_limit, speed, inside_goal)

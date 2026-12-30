@@ -93,6 +93,7 @@ class Corridor:
         self.spawn = self.at(1.15)[0]
         self.goal = self.at(self.length-1.15)[0]
         self.goal_station = self.length-1.15
+        self.goal_heading = float(self.headings[-1])
         self.walls = []
         normals = np.stack((-np.sin(self.angles), np.cos(self.angles)), axis=-1)
         for side in (-1, 1):
@@ -196,6 +197,8 @@ class OpenTerrain:
         self.length = float(rng.uniform(goal_min_distance, goal_max_distance))
         self.goal = self.spawn + direction * self.length
         self.goal_station = self.length
+        # Independent reproducible heading without changing obstacle RNG.
+        self.goal_heading = float(np.random.default_rng([seed, 0x414D4532]).uniform(-np.pi, np.pi))
         self.points = np.stack((self.spawn, self.goal))
         self.stations = np.array([0.0, self.length])
         self.angles = np.array([bearing, bearing])

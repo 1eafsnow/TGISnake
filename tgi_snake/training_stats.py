@@ -1,5 +1,6 @@
 """Training statistics for one completed environment-map round."""
 import time
+from .timing import DT
 
 
 def mean_or_none(total, count):
@@ -27,24 +28,28 @@ def format_round_report(report):
         f"Episodes: {count} | success={successes}/{count} "
         f"({100 * successes / max(1, count):.2f}%) "
         f"| failure={report['failures']} | timeout={report['timeouts']}",
-        f"Reasons: outside={report.get('outside', 0)} | stuck={report.get('stuck', 0)}",
-        f"Ground contact (episodes, non-terminal): base_fall={report.get('base_falls', 0)} "
+        f"Reasons: outside={report.get('outside', 0)} | continuous_contact={report.get('contact_timeouts', 0)} "
+        f"| unsafe_height={report.get('unsafe_height', 0)}",
+        f"Ground contact (episodes): base_fall={report.get('base_falls', 0)} "
         f"| track_fall={report.get('track_falls', 0)} | success_after_contact={report.get('success_after_contact', 0)} "
-        f"| contact_step_fraction={format_mean(report.get('contact_step_fraction'))}",
+        f"| contact_step_fraction={format_mean(report.get('contact_step_fraction'))} "
+        f"| max_contact_seconds={format_mean(report.get('max_contact_seconds'))}",
         f"Task: mean_peak_progress={format_mean(report.get('mean_peak_progress'))} "
         f"| mean_peak_distance_m={format_mean(report.get('mean_peak_distance_m'))} "
-        f"| ground_contact_cost={format_mean(report.get('ground_contact_cost'))} "
-        f"| collision_cost={format_mean(report.get('collision_cost'))} "
-        f"| effort_cost={format_mean(report.get('effort_cost'))} "
-        f"| slip_cost={format_mean(report.get('slip_cost'))}",
-        f"Posture: pitch_change_cost={format_mean(report.get('pitch_change_cost'))} "
-        f"| pitch_neutral_cost={format_mean(report.get('pitch_neutral_cost'))} "
-        f"| base_height_cost={format_mean(report.get('base_height_cost'))} "
-        f"| mean_base_height_m={format_mean(report.get('mean_base_height_m'))}",
+        f"| pos_score={format_mean(report.get('pos_score'))} "
+        f"| heading_score={format_mean(report.get('heading_score'))} "
+        f"| face_score={format_mean(report.get('face_score'))}",
         f"Motion: move_score={format_mean(report.get('move_score'))} "
-        f"| settle_score={format_mean(report.get('settle_score'))} "
+        f"| stand_score={format_mean(report.get('stand_score'))} "
         f"| mean_speed_mps={format_mean(report.get('mean_speed_mps'))} "
         f"| goal_step_fraction={format_mean(report.get('goal_step_fraction'))}",
+        f"Costs: roll_cost={format_mean(report.get('roll_cost'))} "
+        f"| lateral_cost={format_mean(report.get('lateral_cost'))} "
+        f"| action_rate={format_mean(report.get('action_rate'))} "
+        f"| power_w={format_mean(report.get('power_w'))} "
+        f"| joint_velocity_cost={format_mean(report.get('joint_velocity_cost'))} "
+        f"| impact={format_mean(report.get('impact'))} "
+        f"| joint_limit={format_mean(report.get('joint_limit'))}",
         f"Run total: episodes={total} success={total_successes}/{total} "
         f"({100 * total_successes / max(1, total):.2f}%)",
         f"Real reward: episode_mean={format_mean(report['episode_reward'])} "
@@ -76,7 +81,8 @@ class TrainingStats:
         self.episode_returns = torch.zeros(num_envs, device=device)
         # Successes, failures, timeouts, return sum, length sum, step reward sum.
         self.outcomes = torch.zeros(6, device=device)
-        self.task = torch.zeros(20, device=device)
+        self.task = torch.zeros(23, device=device)
+        self.max_contact_steps = torch.zeros((), device=device)
         self.base_contact_seen = torch.zeros(num_envs, dtype=torch.bool, device=device)
         self.track_contact_seen = torch.zeros_like(self.base_contact_seen)
         self.peak_progress = torch.zeros(num_envs, device=device)
@@ -92,7 +98,7 @@ class TrainingStats:
         self.round_started = self.started
 
     def record_step(self, rewards, active, terminal, done, success, steps,
-                    result=None, stuck=None, goal_station=None, progress_start=1.15):
+                    result=None, goal_station=None, progress_start=1.15):
         torch = self.torch
         completed = active & done
         step_rewards = torch.where(active, rewards.detach(), 0.0)
@@ -114,24 +120,30 @@ class TrainingStats:
             base = completed & self.base_contact_seen
             track = completed & self.track_contact_seen
             outside = completed & result.outside
+            self.max_contact_steps = torch.maximum(
+                self.max_contact_steps, torch.where(active, result.contact_age, 0).amax().float()
+            )
             self.task += torch.stack((
-                base.sum(), track.sum(), outside.sum(), (completed & stuck).sum(),
+                base.sum(), track.sum(), outside.sum(), (completed & result.contact_timeout).sum(),
+                (completed & result.unsafe & ~result.outside & ~result.contact_timeout).sum(),
                 torch.where(completed, self.peak_progress, 0.0).sum(),
-                torch.where(active, result.ground_contact_cost, 0.0).sum(),
-                torch.where(active, result.collision_cost, 0.0).sum(),
-                torch.where(active, result.effort_cost, 0.0).sum(),
-                torch.where(active, result.slip_cost, 0.0).sum(),
                 torch.where(completed, self.peak_progress * (goal_station - progress_start), 0.0).sum(),
                 (completed & success & (self.base_contact_seen | self.track_contact_seen)).sum(),
                 (active & (result.base_fall | result.track_fall)).sum(),
-                torch.where(active, result.pitch_change_cost, 0.0).sum(),
-                torch.where(active, result.pitch_neutral_cost, 0.0).sum(),
-                torch.where(active, result.base_height_cost, 0.0).sum(),
-                torch.where(active, result.base_height_m, 0.0).sum(),
+                torch.where(active, result.pos_score, 0.0).sum(),
+                torch.where(active, result.heading_score, 0.0).sum(),
+                torch.where(active, result.face_score, 0.0).sum(),
                 torch.where(active, result.move_score, 0.0).sum(),
-                torch.where(active, result.settle_score, 0.0).sum(),
+                torch.where(active, result.stand_score, 0.0).sum(),
                 torch.where(active, result.speed_mps, 0.0).sum(),
                 (active & result.inside_goal).sum(),
+                torch.where(active, result.roll_cost, 0.0).sum(),
+                torch.where(active, result.lateral_cost, 0.0).sum(),
+                torch.where(active, result.action_rate, 0.0).sum(),
+                torch.where(active, result.power, 0.0).sum(),
+                torch.where(active, result.joint_velocity_cost, 0.0).sum(),
+                torch.where(active, result.impact, 0.0).sum(),
+                torch.where(active, result.joint_limit, 0.0).sum(),
             ))
             self.peak_progress.masked_fill_(completed, 0.0)
             self.base_contact_seen.masked_fill_(completed, False)
@@ -156,7 +168,10 @@ class TrainingStats:
         # Only transfer training statistics to the CPU at the round boundary.
         success, failure, timeout, returns, lengths, rewards = self.outcomes.tolist()
         world, state, force, actor, critic, ground_loss = self.losses.tolist()
-        base, track, outside, stuck, peak, ground_cost, collision, effort, slip, peak_m, recovered, contact_steps, pitch_change, pitch_neutral, height_cost, base_height, move_score, settle_score, speed, goal_steps = self.task.tolist()
+        (base, track, outside, contact_timeouts, unsafe_height, peak, peak_m,
+         recovered, contact_steps, pos, heading, face, move, stand, speed,
+         goal_steps, roll, lateral, action_rate, power, joint_velocity,
+         impact, joint_limit) = self.task.tolist()
         count = int(success + failure + timeout)
         self.total_episodes += count
         self.total_successes += int(success)
@@ -168,23 +183,27 @@ class TrainingStats:
             base_falls=int(base),
             track_falls=int(track),
             outside=int(outside),
-            stuck=int(stuck),
+            contact_timeouts=int(contact_timeouts),
+            unsafe_height=int(unsafe_height),
             mean_peak_progress=mean_or_none(peak, count),
             mean_peak_distance_m=mean_or_none(peak_m, count),
-            ground_contact_cost=mean_or_none(ground_cost, transitions),
             success_after_contact=int(recovered),
             contact_step_fraction=mean_or_none(contact_steps, transitions),
-            collision_cost=mean_or_none(collision, transitions),
-            effort_cost=mean_or_none(effort, transitions),
-            slip_cost=mean_or_none(slip, transitions),
-            pitch_change_cost=mean_or_none(pitch_change, transitions),
-            pitch_neutral_cost=mean_or_none(pitch_neutral, transitions),
-            base_height_cost=mean_or_none(height_cost, transitions),
-            mean_base_height_m=mean_or_none(base_height, transitions),
-            move_score=mean_or_none(move_score, transitions - goal_steps),
-            settle_score=mean_or_none(settle_score, goal_steps),
+            max_contact_seconds=float(self.max_contact_steps.item()) * DT,
+            pos_score=mean_or_none(pos, transitions),
+            heading_score=mean_or_none(heading, transitions),
+            face_score=mean_or_none(face, transitions),
+            move_score=mean_or_none(move, transitions),
+            stand_score=mean_or_none(stand, transitions),
             mean_speed_mps=mean_or_none(speed, transitions),
             goal_step_fraction=mean_or_none(goal_steps, transitions),
+            roll_cost=mean_or_none(roll, transitions),
+            lateral_cost=mean_or_none(lateral, transitions),
+            action_rate=mean_or_none(action_rate, transitions),
+            power_w=mean_or_none(power, transitions),
+            joint_velocity_cost=mean_or_none(joint_velocity, transitions),
+            impact=mean_or_none(impact, transitions),
+            joint_limit=mean_or_none(joint_limit, transitions),
             episodes=count,
             successes=int(success),
             failures=int(failure),
@@ -215,6 +234,7 @@ class TrainingStats:
         )
         self.outcomes.zero_()
         self.task.zero_()
+        self.max_contact_steps.zero_()
         self.losses.zero_()
         self.world_updates = self.actor_updates = self.critic_updates = 0
         self.last_transitions = history.total
