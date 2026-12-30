@@ -72,5 +72,36 @@ class TrainingStatsTests(unittest.TestCase):
         self.assertIn("round_transitions=3", report)
 
 
+    @unittest.skipIf(torch is None, "PyTorch is unavailable")
+    def test_nonterminal_contact_counts_once_and_success(self):
+        from types import SimpleNamespace
+        stats = TrainingStats(2, "cpu")
+        history = MapHistory(10)
+        terrain = object()
+        active = torch.ones(2, dtype=torch.bool)
+        no = torch.zeros_like(active)
+        zero = torch.zeros(2)
+
+        def record(base, track, done, success):
+            outcome = SimpleNamespace(
+                progress=zero, base_fall=torch.tensor(base), track_fall=torch.tensor(track),
+                outside=no, ground_contact_cost=zero, collision_cost=zero,
+                effort_cost=zero, slip_cost=zero,
+            )
+            stats.record_step(zero, active, done, done, success, torch.ones(2),
+                              result=outcome, stuck=no, goal_station=3, progress_start=0)
+            history.append(0, 2, terrain)
+
+        record([True, False], [True, True], no, no)
+        record([False, False], [True, False], active, active)
+        report = stats.finish_round(
+            history, round_index=0, map_seed=42, length=3, bends=0,
+            fixed_map=False, iteration=0, iterations=10, phase="warmup",
+        )
+        self.assertIn("base_fall=1 | track_fall=2 | success_after_contact=2", report)
+        self.assertIn("failure=0", report)
+        self.assertIn("contact_step_fraction=0.750000", report)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ from .model import JOINTS, BODIES, source_geometry, write_scene
 from .control import SCALE, JOINT_TORQUE_LIMIT, TRACK_RADIUS, filter_action, joint_torque, track_step
 
 from .timing import DT, DEFAULT_PHYSICS_HZ, physics_substeps
+from .floor_contact import GROUND_GROUPS, floor_shell_mapping, floor_pair_groups
 
 PHYSICS_DT = 1.0 / DEFAULT_PHYSICS_HZ
 GEOMS = source_geometry()
@@ -93,6 +94,9 @@ class SnakeSim:
         self.contact_range = torch.arange(self.d.naconmax, device=device)
         self.glookup = torch.full((num_envs,self.solver.mj_model.ngeom),-1,device=device,dtype=torch.long)
         self.glookup[self.world,self.gids] = torch.arange(len(NAMES),device=device)
+        floor, shells = floor_shell_mapping(mapping, self.model.shape_label)
+        self.floor_lookup = self.tensor(floor, torch.bool)
+        self.shell_lookup = self.tensor(shells, torch.long)
         self.contact_ids = wp.array(np.arange(self.d.naconmax,dtype=np.int32),device=device)
         self.contact_wrench = wp.zeros(self.d.naconmax,dtype=wp.spatial_vector,device=device)
         self.initial_q = self.view(self.model.joint_q).clone()
@@ -101,6 +105,7 @@ class SnakeSim:
         self.integral = torch.zeros((num_envs,4),device=device)
         self.action = torch.zeros((num_envs,6),device=device)
         self.load = torch.zeros((num_envs,len(NAMES),3),device=device)
+        self.ground_force = torch.zeros((num_envs, GROUND_GROUPS), device=device)
         self.scale = self.tensor(SCALE)
         self.steps = torch.zeros(num_envs,dtype=torch.long,device=device)
         self.reset()
@@ -145,6 +150,7 @@ class SnakeSim:
             self.integral[indices] = 0
             self.action[indices] = 0
             self.load[indices] = 0
+            self.ground_force[indices] = 0
             self.steps[indices] = 0
             if hasattr(self.d,"qacc_warmstart"):
                 self.view(self.d.qacc_warmstart)[indices] = 0
@@ -180,13 +186,23 @@ class SnakeSim:
             mask = valid & robot[:, k]
             index = worlds*len(NAMES)+label.clamp_min(0)
             out.index_add_(0,index,torch.where(mask[:,None],sign*force,0.0))
-        return out.reshape_as(self.load)
+        # A contact must pair a named shell with the floor, not a pad or obstacle.
+        floor = geom_valid & self.floor_lookup[worlds[:, None], safe_geoms]
+        shells = torch.where(geom_valid, self.shell_lookup[worlds[:, None], safe_geoms], -1)
+        groups = floor_pair_groups(torch, floor, shells, valid)
+        mask = groups >= 0
+        # Sum magnitudes before reducing across contacts, so they cannot cancel.
+        magnitude = torch.linalg.vector_norm(torch.where(mask[:, None], force, 0.0), dim=-1)
+        ground = torch.zeros_like(self.ground_force).flatten()
+        ground.index_add_(0, worlds * GROUND_GROUPS + groups.clamp_min(0), magnitude)
+        return out.reshape_as(self.load), ground.reshape_as(self.ground_force)
 
     @torch.no_grad()
     def step(self, action):
         self.action = filter_action(torch, self.action, action)
         target = self.action*self.scale
         total = torch.zeros_like(self.load)
+        ground_total = torch.zeros_like(self.ground_force)
         with self.stream():
             desired = target[:, [0, 5]]
             sv = self.view(self.m.geom_surfacevel)
@@ -226,7 +242,9 @@ class SnakeSim:
                 self.a,self.b = self.b,self.a
                 qa, qb = qb, qa
                 da, db = db, da
-                self.load = self.forces()
+                self.load, ground = self.forces()
                 total += self.load
+                ground_total += ground
+        self.ground_force = ground_total / self.substeps
         self.steps += 1
         return self.state(), total / self.substeps

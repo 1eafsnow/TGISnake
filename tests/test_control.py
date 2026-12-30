@@ -1,4 +1,5 @@
 import unittest
+import math
 import numpy as np
 from tgi_snake.control import (
     SCALE, JOINT_TORQUE_LIMIT, TRACK_SPEED_LIMIT, filter_action, joint_torque, track_step
@@ -7,7 +8,13 @@ from tgi_snake.control import (
 
 class ControlTests(unittest.TestCase):
     def test_action_scale(self):
-        self.assertEqual(SCALE, (20.0, 3.14, 3.14, 3.14, 3.14, 20.0))
+        self.assertEqual(SCALE, (20.0, math.pi / 2, math.pi / 2, math.pi / 2, math.pi / 2, 20.0))
+
+    def test_target_angle_clamp(self):
+        target = np.array([math.pi, -math.pi])
+        q = np.array([math.pi / 2, -math.pi / 2])
+        torque, _ = joint_torque(np, target, q, np.zeros(2), np.zeros(2), 0.001)
+        np.testing.assert_allclose(torque, 0)
 
     def test_integral_headroom_and_unwind(self):
         torque, integral = joint_torque(

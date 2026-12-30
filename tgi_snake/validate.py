@@ -26,8 +26,11 @@ def summarize(rows):
         "success_rate": len(successes)/len(completed) if completed else 0.0,
         "mean_max_progress": float(np.mean([r["max_progress_fraction"] for r in completed])) if completed else 0.0,
         "mean_success_seconds": float(np.mean([r["seconds"] for r in successes])) if successes else None,
+        "base_contact_episodes": sum(bool(r.get("base_contact")) for r in completed),
+        "track_contact_episodes": sum(bool(r.get("track_contact")) for r in completed),
+        "success_after_contact": sum(bool(r.get("base_contact") or r.get("track_contact")) for r in successes),
         "failures": {reason: sum(r["result"] == reason for r in rows)
-                     for reason in ("timeout", "fall", "track_fall", "outside", "stuck", "nonfinite", "skipped")},
+                     for reason in ("timeout", "outside", "stuck", "nonfinite", "skipped")},
     }
 
 
@@ -41,14 +44,14 @@ def save_report(path, args, rows):
     tmp.replace(path)
 
 
-def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, state, rows, result=None):
+def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, state, rows, result=None, base_contact=False, track_contact=False):
     stats = summarize(rows)
     total = corridor.goal_station-corridor.progress_start
     fraction = np.clip((progress-corridor.progress_start)/total, 0, 1)
     peak = np.clip((max_progress-corridor.progress_start)/total, 0, 1)
     result_text = {
-        None: "运行中", "success": "成功", "timeout": "超时", "fall": "翻倒",
-        "outside": "离开训练区域", "track_fall": "履带侧翻", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
+        None: "运行中", "success": "成功", "timeout": "超时",
+        "outside": "离开训练区域", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
     }[result]
     return (
         f"**验证：** {episode+1}/{args.episodes} · {result_text}\n\n"
@@ -59,8 +62,8 @@ def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, 
         f"**实际履带转速：** {state[26]:.2f}, {state[27]:.2f} rad/s\n\n"
         f"**成功率：** {stats['successes']}/{stats['completed']} "
         f"({stats['success_rate']:.1%})\n\n"
-        f"超时 {stats['failures']['timeout']} · 翻倒 {stats['failures']['fall']} · "
-        f"履带侧翻 {stats['failures']['track_fall']} · 越界 {stats['failures']['outside']} · "
+        f"**本轮碰撞体触地：** 机身/连杆 {'是' if base_contact else '否'} · 履带 {'是' if track_contact else '否'}（不终止）\n\n"
+        f"超时 {stats['failures']['timeout']} · 越界 {stats['failures']['outside']} · "
         f"停滞 {stats['failures']['stuck']}"
     )
 
@@ -156,13 +159,15 @@ def main():
                 progress = max_progress = float(stall_ref[0])
                 total = corridor.goal_station - corridor.progress_start
                 result = "timeout"
+                base_contact = track_contact = False
+                contact_steps = 0
                 elapsed = 0.0
                 terminal_state = s[0].cpu().numpy()
                 if viewer:
                     viewer.skip.clear()
                     viewer.set_map(corridor, terrain, geometry)
                     viewer.update(sim, status_text(episode, args, seed, elapsed, progress,
-                                                   max_progress, corridor, terminal_state, rows))
+                                                   max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
                 deadline = time.monotonic()
                 next_frame = deadline
                 step = 0
@@ -176,7 +181,7 @@ def main():
                         )):
                             if viewer.connected() and time.monotonic() >= next_frame:
                                 viewer.update(sim, status_text(episode, args, seed, elapsed, progress,
-                                                               max_progress, corridor, terminal_state, rows))
+                                                               max_progress, corridor, terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
                                 next_frame = time.monotonic() + 1/args.fps
                             time.sleep(0.05)
                             deadline = time.monotonic()
@@ -185,10 +190,10 @@ def main():
                         nxt, force = sim.step(a)
                         step += 1
                         elapsed = step*DT
-                        if not torch.isfinite(nxt).all():
+                        if not (torch.isfinite(nxt).all() & torch.isfinite(force).all() & torch.isfinite(sim.ground_force).all()):
                             result = "nonfinite"
                             break
-                        outcome = reward(s, nxt, a, terrain, geometry, force, config)
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config, ground_force=sim.ground_force)
                         stall_ref, stall_age, stuck = advance_stall(
                             torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
                         )
@@ -199,9 +204,11 @@ def main():
                             outcome.track_fall[0], outcome.outside[0], stuck[0],
                         )).tolist()
                         max_progress = max(max_progress, progress)
-                        if success or base_fall or track_fall or outside or stalled:
-                            result = ("success" if success else "fall" if base_fall else
-                                      "track_fall" if track_fall else "outside" if outside else "stuck")
+                        base_contact |= bool(base_fall)
+                        track_contact |= bool(track_fall)
+                        contact_steps += int(bool(base_fall or track_fall))
+                        if success or outside or stalled:
+                            result = ("success" if success else "outside" if outside else "stuck")
                             break
                         if viewer:
                             now = time.monotonic()
@@ -209,7 +216,7 @@ def main():
                                 terminal_state = s[0].cpu().numpy()
                                 viewer.update(sim, status_text(episode, args, seed, elapsed,
                                                                progress, max_progress, corridor,
-                                                               terminal_state, rows))
+                                                               terminal_state, rows, base_contact=base_contact, track_contact=track_contact))
                                 next_frame = now+1/args.fps
                             deadline = max(deadline+DT, time.monotonic())
                             time.sleep(max(0.0, deadline-time.monotonic()))
@@ -221,6 +228,8 @@ def main():
                     "bends": len(corridor.headings)-1,
                     "goal_distance_m": float(np.linalg.norm(terminal_state[:2] - corridor.goal)),
                     "terrain_mode": args.terrain_mode,
+                    "base_contact": base_contact, "track_contact": track_contact,
+                    "contact_steps": contact_steps,
                     "final_progress_fraction": float(np.clip((progress-corridor.progress_start)/total, 0, 1)),
                     "max_progress_fraction": float(np.clip((max_progress-corridor.progress_start)/total, 0, 1)),
                 }
@@ -229,7 +238,7 @@ def main():
                 print(json.dumps(row, ensure_ascii=False), flush=True)
                 if viewer:
                     message = status_text(episode, args, seed, elapsed, progress, max_progress,
-                                          corridor, terminal_state, rows, result)
+                                          corridor, terminal_state, rows, result, base_contact, track_contact)
                     if result != "nonfinite":
                         viewer.update(sim, message)
                     else:

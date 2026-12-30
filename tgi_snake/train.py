@@ -8,6 +8,7 @@ from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
 from .replay_history import MapHistory
 from .sim import DT, SnakeSim
 from .control import CONTROL_VERSION
+from .floor_contact import GROUND_GROUPS
 from .training_stats import TrainingStats
 from .reward_config import (REWARD_VERSION, RewardConfig, advance_stall, obstacle_count)
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
@@ -21,26 +22,27 @@ class Replay:
         self.a = torch.empty((size, 6), device=device)
         self.n = torch.empty_like(self.s)
         self.f = torch.empty((size, CONTACT, 3), device=device)
+        self.ground_force = torch.empty((size, GROUND_GROUPS), device=device)
         self.remaining = torch.empty(size, device=device)
         self.stall_reference = torch.empty(size, device=device)
         self.stall_age = torch.empty(size, dtype=torch.long, device=device)
         self.size = size
         self.history = MapHistory(size, max_maps, seed)
 
-    def push(self, s, a, n, f, remaining, ref, age, indices, round_index, terrain):
+    def push(self, s, a, n, f, ground_force, remaining, ref, age, indices, round_index, terrain):
         count = len(indices)
         if not count:
             return
         idx = (torch.arange(count, device=s.device) + self.history.total) % self.size
         for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f),
-                         (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age)):
+                         (self.ground_force, ground_force), (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age)):
             dst[idx] = src.index_select(0, indices)
         self.history.append(round_index, count, terrain)
 
     def sample(self, batch):
         span = self.history.choose()
         i = torch.randint(span.start, span.stop, (batch,), device=self.s.device) % self.size
-        return self.s[i], self.a[i], self.n[i], self.f[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i]
+        return self.s[i], self.a[i], self.n[i], self.f[i], self.ground_force[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i]
 
 
 def optimize(loss,opt,params):
@@ -193,7 +195,7 @@ def main():
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            result = reward(s, nxt, a, terrain, geom, f, config)
+            result = reward(s, nxt, a, terrain, geom, f, config, ground_force=sim.ground_force)
             next_ref, next_age, stuck = advance_stall(
                 torch, result.progress, stall_ref, stall_age, result.done, config, DT
             )
@@ -201,9 +203,10 @@ def main():
             rewards = result.value - config.stall_penalty * stuck.float()
             done = terminal | (sim.steps >= args.episode_steps)
             if not (torch.isfinite(nxt.index_select(0, active_indices)).all()
-                    & torch.isfinite(f.index_select(0, active_indices)).all()):
+                    & torch.isfinite(f.index_select(0, active_indices)).all()
+                    & torch.isfinite(sim.ground_force.index_select(0, active_indices)).all()):
                 raise FloatingPointError("Non-finite Newton state")
-            replay.push(s, a, nxt, f, remaining, stall_ref, stall_age, active_indices, round_index, terrain)
+            replay.push(s, a, nxt, f, sim.ground_force, remaining, stall_ref, stall_age, active_indices, round_index, terrain)
             stats.record_step(rewards, active, terminal, done, result.success, sim.steps,
                               result=result, stuck=stuck, goal_station=terrain.goal_station, progress_start=terrain.progress_start)
             stall_ref, stall_age = next_ref, next_age
@@ -238,15 +241,16 @@ def main():
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
-            x, a, y, f, remaining, model_terrain, _, _ = replay.sample(args.batch)
-            pred, force = wm(x, a, model_terrain, geom, remaining=remaining)
+            x, a, y, f, ground_force, remaining, model_terrain, _, _ = replay.sample(args.batch)
+            pred, force, ground_prediction = wm(x, a, model_terrain, geom, remaining=remaining)
             state_loss = (pred - y).square().mean()
             force_loss = ((force - f) / 50).square().mean()
-            loss = state_loss + 0.25 * force_loss
+            ground_loss = ((ground_prediction - ground_force) / 50).square().mean()
+            loss = state_loss + 0.25 * force_loss + 0.25 * ground_loss
             optimize(loss, ow, wm.parameters())
-            stats.record_world(loss, state_loss, force_loss)
+            stats.record_world(loss, state_loss, force_loss, ground_loss)
         if it >= args.model_only:
-            x, _, _, _, remaining, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
+            x, _, _, _, _, remaining, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
             wm.requires_grad_(False)
             critic.requires_grad_(False)
             alive = torch.ones(len(x),device=dev)
@@ -254,8 +258,9 @@ def main():
             ob = observe(x, imag_terrain, geom, remaining)
             for t in range(args.horizon):
                 a = actor(ob)
-                y, predicted_force = wm(x, a, imag_terrain, geom, observation=ob)
-                result = reward(x, y, a, imag_terrain, geom, predicted_force, config)
+                y, predicted_force, predicted_ground = wm(x, a, imag_terrain, geom, observation=ob)
+                result = reward(x, y, a, imag_terrain, geom, predicted_force, config,
+                                ground_force=predicted_ground)
                 imag_ref, imag_age, stuck = advance_stall(
                     torch, result.progress, imag_ref, imag_age, result.done, config, DT
                 )

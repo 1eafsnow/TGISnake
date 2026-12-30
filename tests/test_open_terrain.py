@@ -34,6 +34,9 @@ class OpenTerrainTests(unittest.TestCase):
             path = Path(tmp) / "world.xml"
             write_scene(OpenTerrain(2, 12), path)
             world = ET.parse(path).getroot().find("worldbody")
+            for joint in world.findall(".//joint"):
+                self.assertEqual(joint.get("limited"), "true")
+                np.testing.assert_allclose([float(x) for x in joint.get("range").split()], [-np.pi/2, np.pi/2])
             self.assertEqual(len(world.findall("geom")), 13)
             self.assertFalse(any(g.get("name").startswith("wall") for g in world.findall("geom")))
 

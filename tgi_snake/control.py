@@ -4,12 +4,14 @@ The functions accept NumPy or PyTorch arrays through their array namespace.
 All control calculations in the Newton simulator run on the GPU.
 """
 
+import math
+
 POSITION_KP = 10.0
 VELOCITY_KP = 15.0
 VELOCITY_KI = 10.0
 JOINT_SPEED_LIMIT = 5.0
 JOINT_TORQUE_LIMIT = 60.0
-Q_TARGET_LIMIT = 3.14
+Q_TARGET_LIMIT = math.pi / 2
 
 TRACK_KP = 20.0
 TRACK_INERTIA = 0.08
@@ -27,7 +29,7 @@ SCALE = (
     Q_TARGET_LIMIT,
     TRACK_SPEED_LIMIT,
 )
-CONTROL_VERSION = "pd_mujoco_defaults_v2"
+CONTROL_VERSION = "pd_mujoco_joint90_v3"
 
 
 def filter_action(xp, previous, action):

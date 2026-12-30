@@ -9,9 +9,9 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig
+from .reward_config import RewardConfig, ground_contact_cost
+from .floor_contact import GROUND_GROUPS
 from typing import NamedTuple
-import math
 from .scan_config import OBS, scan_grid
 import xml.etree.ElementTree as ET
 
@@ -229,6 +229,9 @@ class WorldModel(nn.Module):
         super().__init__()
         self.trunk = mlp(OBS+ACTION+CONTACT*3,256)
         self.contact = nn.Linear(256,CONTACT*3)
+        self.ground_contact = nn.Linear(256, GROUND_GROUPS)
+        nn.init.zeros_(self.ground_contact.weight)
+        nn.init.zeros_(self.ground_contact.bias)
         self.dynamics = mlp(256+CONTACT*3, STATE-6)
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
@@ -250,7 +253,8 @@ class WorldModel(nn.Module):
         # Filtered actions are exactly known, not learned.
         filtered = filter_action(torch, s[:, 28:34], a)
         nxt = torch.cat((nxt[:,:26],nxt[:,26:28].clamp(-TRACK_SPEED_LIMIT,TRACK_SPEED_LIMIT),filtered,nxt[:,34:].clamp(-1.0,1.0)),1)
-        return nxt, force
+        ground_force = self.ground_contact(x) * 50
+        return nxt, force, ground_force
 
 
 class RewardResult(NamedTuple):
@@ -261,26 +265,13 @@ class RewardResult(NamedTuple):
     base_fall: torch.Tensor
     track_fall: torch.Tensor
     outside: torch.Tensor
-    roll_cost: torch.Tensor
+    ground_contact_cost: torch.Tensor
     collision_cost: torch.Tensor
     effort_cost: torch.Tensor
     slip_cost: torch.Tensor
 
 
-def track_roll_cost(rotations, threshold_degrees):
-    # Roll about the longitudinal axis, independent of pitch. Near vertical
-    # the gravity projection onto the cross-section is too small to classify.
-    side_z = rotations[..., 2, 1]
-    up_z = rotations[..., 2, 2]
-    projection = (side_z.square() + up_z.square() + 1e-8).sqrt()
-    cosine = (up_z / projection).clamp(-1.0, 1.0)
-    reliable = projection > 0.25
-    cost = torch.where(reliable, 1.0 - cosine, 0.0).mean(-1)
-    fallen = (reliable & (cosine < math.cos(math.radians(threshold_degrees)))).any(-1)
-    return cost, fallen
-
-
-def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground_force):
     """Same differentiable reward for measured and predicted contact forces."""
     old_points = geometry.positions(s)
     points, body_r, geom_r = geometry.kinematics(nxt)
@@ -301,9 +292,9 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
         success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
         outside = dist > 0.7
         goal_bonus = torch.zeros_like(end)
-    base_fall = (nxt[:, 11] < 0.25) | (nxt[:, 2] < 0.035) | (nxt[:, 2] > 1.2)
-    roll, track_fall = track_roll_cost(body_r[:, geometry.track_bodies], config.track_fall_degrees)
-    failure = base_fall | track_fall | outside
+    ground_cost, base_fall, track_fall = ground_contact_cost(torch, ground_force, config)
+    # Grounded shells are a cost, never a terminal condition.
+    failure = outside
     success = success & ~failure
 
     # The force label is per-geometry mean net force in world coordinates.
@@ -336,8 +327,8 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
     value = (config.progress * (p1 - p0) - config.time + goal_bonus
              - config.action * a.square().mean(-1)
              - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
-             - config.track_roll * roll - config.nontrack_contact * collision
+             - config.ground_contact * ground_cost - config.nontrack_contact * collision
              - config.joint_effort * effort - config.belt_slip * slip
              + config.success * success.float() - config.failure * failure.float())
     return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        roll, collision, effort, slip)
+                        ground_cost, collision, effort, slip)

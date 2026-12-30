@@ -2,7 +2,7 @@
 from dataclasses import asdict, dataclass
 import math
 
-REWARD_VERSION = "open_goal_v4"
+REWARD_VERSION = "open_goal_ground_contact_v5"
 
 
 @dataclass(frozen=True)
@@ -16,8 +16,9 @@ class RewardConfig:
     goal_radius: float = 0.5
     action: float = 0.01
     smoothness: float = 0.015
-    track_roll: float = 0.03
-    track_fall_degrees: float = 75.0
+    ground_contact: float = 0.03  # per shell group per control step
+    ground_contact_scale: float = 5.0  # N at full penalty
+    ground_contact_threshold: float = 0.0  # any positive measured shell-floor force
     nontrack_contact: float = 0.08
     contact_force_scale: float = 100.0
     contact_force_deadband: float = 5.0
@@ -50,3 +51,11 @@ def advance_stall(torch, progress, reference, age, terminal, config, dt):
     age = torch.where(advanced, 0, age + 1)
     stuck = (age >= config.stall_limit(dt)) & ~terminal
     return reference, age, stuck
+
+
+def ground_contact_cost(xp, forces, config):
+    """Continuous force penalty and separate diagnostic contact flags."""
+    positive = xp.clip(forces, 0.0, None)
+    cost = xp.clip(positive / config.ground_contact_scale, 0.0, 1.0).sum(-1)
+    touched = positive > config.ground_contact_threshold
+    return cost, touched[..., 0], touched[..., 1:].any(-1)

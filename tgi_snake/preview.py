@@ -159,6 +159,8 @@ def main():
             s = current[0].cpu().numpy()
             progress = corridor.project(s[:2])[0]
             info.content = f"**地图种子：** {corridor.seed}\n\n**仿真时间：** {t:.1f} s\n\n**任务进度：** {progress-corridor.progress_start:.2f} / {corridor.goal_station-corridor.progress_start:.2f} m\n\n**目标距离：** {np.linalg.norm(s[:2]-corridor.goal):.2f} m\n\n**履带实际转速：** {s[26]:.2f}, {s[27]:.2f} rad/s"
+            contact = sim.ground_force[0].cpu().numpy() > 0
+            info.content += f"\n\n**碰撞体触地：** 机身/连杆 {bool(contact[0])} · 前履带 {bool(contact[1])} · 后履带 {bool(contact[2])}"
             next_frame = now+1/args.fps
         deadline = max(deadline+0.02,time.monotonic())
         time.sleep(max(0,deadline-time.monotonic()))

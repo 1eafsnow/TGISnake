@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall
+from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall, ground_contact_cost
 from tgi_snake.terrain import Corridor, OpenTerrain
 
 try:
@@ -31,14 +31,15 @@ class RewardConfigTests(unittest.TestCase):
         np.testing.assert_array_equal(stuck, [True, False, False])
         np.testing.assert_array_equal(age, [3, 0, 3])
 
-    @unittest.skipIf(torch is None, "PyTorch unavailable")
-    def test_roll_and_pitch(self):
-        from tgi_snake.learning import exp, track_roll_cost
-        angles = torch.tensor([[0., 1.5, 0.], [1.5, 0., 0.], [3.14, 0., 0.]])
-        rotations = exp(angles)[:, None]
-        cost, fallen = track_roll_cost(rotations, 75.0)
-        self.assertAlmostEqual(float(cost[0]), 0.0, places=5)
-        self.assertEqual(fallen.tolist(), [False, True, True])
+    def test_ground_contact_cost(self):
+        config = RewardConfig()
+        cost, base, track = ground_contact_cost(
+            np, np.array([[0., 0., 0.], [10., 0., 0.],
+                          [0., 2.5, 5.], [-1., -1., -1.]]), config
+        )
+        np.testing.assert_allclose(cost, [0, 1, 1.5, 0])
+        self.assertEqual(base.tolist(), [False, True, False, False])
+        self.assertEqual(track.tolist(), [False, False, True, False])
 
     @unittest.skipIf(torch is None, "PyTorch unavailable")
     def test_projection_matches_full_centerline(self):
@@ -67,7 +68,7 @@ class RewardConfigTests(unittest.TestCase):
         force = torch.zeros(2, CONTACT, 3)
         force[1, geometry.nontrack_indices[0], 2] = 100.0
         force.requires_grad_()
-        result = reward(state, nxt, action, terrain, geometry, force)
+        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3))
         self.assertEqual(float(result.collision_cost[0]), 0.0)
         self.assertGreater(float(result.collision_cost[1]), 0.0)
         self.assertTrue(torch.isfinite(result.value).all())
@@ -90,11 +91,33 @@ class RewardConfigTests(unittest.TestCase):
         nxt[2, :2] = 10
         action = torch.zeros(3, 6)
         force = torch.zeros(3, CONTACT, 3)
-        result = reward(state, nxt, action, terrain, geometry, force)
+        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3))
         self.assertEqual(result.success.tolist(), [True, False, False])
         self.assertEqual(result.outside.tolist(), [False, False, True])
         self.assertGreater(float(result.value[0]), float(result.value[1]))
         self.assertTrue(torch.isfinite(result.value).all())
+
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_ground_contact_nonterminal_and_angle_independent(self):
+        from tgi_snake.learning import CONTACT, Geometry, Terrain, reward, STATE
+        arena = OpenTerrain(7, 0)
+        terrain, geometry = Terrain(arena), Geometry()
+        state = torch.zeros(4, STATE)
+        state[:, 2] = 0.3
+        state[:, 3:12] = torch.eye(3).reshape(1, 9)
+        nxt = state.clone()
+        # No floor contact: inverted pose is not a terminal or a ground contact.
+        nxt[1, 3:12] = torch.diag(torch.tensor([1., -1., -1.])).flatten()
+        nxt[3, :2] = terrain.goal
+        ground = torch.tensor([[0., 0., 0.], [0., 0., 0.], [10., 5., 0.], [0., 0., 5.]])
+        result = reward(state, nxt, torch.zeros(4, 6), terrain, geometry,
+                        torch.zeros(4, CONTACT, 3), ground_force=ground)
+        self.assertEqual(result.base_fall.tolist(), [False, False, True, False])
+        self.assertEqual(result.track_fall.tolist(), [False, False, True, True])
+        self.assertEqual(result.done.tolist(), [False, False, False, True])
+        self.assertEqual(result.success.tolist(), [False, False, False, True])
+        self.assertAlmostEqual(float(result.value[0] - result.value[2]), 0.06, places=5)
 
 
 
