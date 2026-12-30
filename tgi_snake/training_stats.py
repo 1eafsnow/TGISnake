@@ -19,13 +19,21 @@ def format_round_report(report):
     return "\n".join([
         f"========== MAP ROUND {rounds} COMPLETE ==========",
         f"Map: seed={report['map_seed']} length={report['length']:.2f}m "
-        f"bends={report['bends']} | {'fixed' if report['fixed_map'] else 'random'}",
+        f"bends={report['bends']} | {'fixed' if report['fixed_map'] else 'random'} "
+        f"| mode={report.get('terrain_mode', 'obstacles')}",
         f"Training: iterations={report['iteration']}/{report['iterations']} "
         f"phase={report['phase']} | elapsed={report['elapsed']:.1f}s "
         f"(round={report['round_seconds']:.1f}s)",
         f"Episodes: {count} | success={successes}/{count} "
         f"({100 * successes / max(1, count):.2f}%) "
         f"| failure={report['failures']} | timeout={report['timeouts']}",
+        f"Reasons: base_fall={report.get('base_falls', 0)} | track_fall={report.get('track_falls', 0)} "
+        f"| outside={report.get('outside', 0)} | stuck={report.get('stuck', 0)}",
+        f"Task: mean_peak_progress={format_mean(report.get('mean_peak_progress'))} "
+        f"| roll_cost={format_mean(report.get('roll_cost'))} "
+        f"| collision_cost={format_mean(report.get('collision_cost'))} "
+        f"| effort_cost={format_mean(report.get('effort_cost'))} "
+        f"| slip_cost={format_mean(report.get('slip_cost'))}",
         f"Run total: episodes={total} success={total_successes}/{total} "
         f"({100 * total_successes / max(1, total):.2f}%)",
         f"Real reward: episode_mean={format_mean(report['episode_reward'])} "
@@ -56,6 +64,8 @@ class TrainingStats:
         self.episode_returns = torch.zeros(num_envs, device=device)
         # Successes, failures, timeouts, return sum, length sum, step reward sum.
         self.outcomes = torch.zeros(6, device=device)
+        self.task = torch.zeros(9, device=device)
+        self.peak_progress = torch.zeros(num_envs, device=device)
         # World total, state MSE, force MSE, actor loss, critic loss.
         self.losses = torch.zeros(5, device=device)
         self.world_updates = 0
@@ -67,7 +77,8 @@ class TrainingStats:
         self.started = time.monotonic()
         self.round_started = self.started
 
-    def record_step(self, rewards, active, terminal, done, success, steps):
+    def record_step(self, rewards, active, terminal, done, success, steps,
+                    result=None, stuck=None, goal_station=None):
         torch = self.torch
         completed = active & done
         step_rewards = torch.where(active, rewards.detach(), 0.0)
@@ -81,6 +92,21 @@ class TrainingStats:
             step_rewards.sum(),
         ))
         self.episode_returns.masked_fill_(completed, 0.0)
+        if result is not None:
+            progress = ((result.progress - 1.15) / (goal_station - 1.15)).clamp(0, 1)
+            self.peak_progress = torch.maximum(self.peak_progress, torch.where(active, progress, 0.0))
+            base = completed & result.base_fall
+            track = completed & ~base & result.track_fall
+            outside = completed & ~base & ~track & result.outside
+            self.task += torch.stack((
+                base.sum(), track.sum(), outside.sum(), (completed & stuck).sum(),
+                torch.where(completed, self.peak_progress, 0.0).sum(),
+                torch.where(active, result.roll_cost, 0.0).sum(),
+                torch.where(active, result.collision_cost, 0.0).sum(),
+                torch.where(active, result.effort_cost, 0.0).sum(),
+                torch.where(active, result.slip_cost, 0.0).sum(),
+            ))
+            self.peak_progress.masked_fill_(completed, 0.0)
 
     def record_world(self, loss, state_loss, force_loss):
         self.losses[:3] += self.torch.stack((
@@ -100,6 +126,7 @@ class TrainingStats:
         # Only transfer training statistics to the CPU at the round boundary.
         success, failure, timeout, returns, lengths, rewards = self.outcomes.tolist()
         world, state, force, actor, critic = self.losses.tolist()
+        base, track, outside, stuck, peak, roll, collision, effort, slip = self.task.tolist()
         count = int(success + failure + timeout)
         self.total_episodes += count
         self.total_successes += int(success)
@@ -108,6 +135,15 @@ class TrainingStats:
         seconds = now - self.round_started
         report = dict(
             **context,
+            base_falls=int(base),
+            track_falls=int(track),
+            outside=int(outside),
+            stuck=int(stuck),
+            mean_peak_progress=mean_or_none(peak, count),
+            roll_cost=mean_or_none(roll, transitions),
+            collision_cost=mean_or_none(collision, transitions),
+            effort_cost=mean_or_none(effort, transitions),
+            slip_cost=mean_or_none(slip, transitions),
             episodes=count,
             successes=int(success),
             failures=int(failure),
@@ -136,6 +172,7 @@ class TrainingStats:
             round_seconds=seconds,
         )
         self.outcomes.zero_()
+        self.task.zero_()
         self.losses.zero_()
         self.world_updates = self.actor_updates = self.critic_updates = 0
         self.last_transitions = history.total

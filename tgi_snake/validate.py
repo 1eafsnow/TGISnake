@@ -1,6 +1,7 @@
 """Independent deterministic policy evaluation on unseen random corridors."""
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 import numpy as np
@@ -11,6 +12,7 @@ from .scan_config import observation_spec, require_observation_version
 from .learning import Actor, Geometry, Terrain, observe, reward
 from .sim import DT, SnakeSim
 from .terrain import Corridor, episode_seed
+from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
 
 
 def summarize(rows):
@@ -24,7 +26,7 @@ def summarize(rows):
         "mean_max_progress": float(np.mean([r["max_progress_fraction"] for r in completed])) if completed else 0.0,
         "mean_success_seconds": float(np.mean([r["seconds"] for r in successes])) if successes else None,
         "failures": {reason: sum(r["result"] == reason for r in rows)
-                     for reason in ("timeout", "fall", "outside", "nonfinite", "skipped")},
+                     for reason in ("timeout", "fall", "track_fall", "outside", "stuck", "nonfinite", "skipped")},
     }
 
 
@@ -45,7 +47,7 @@ def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, 
     peak = np.clip((max_progress-1.15)/total, 0, 1)
     result_text = {
         None: "运行中", "success": "成功", "timeout": "超时", "fall": "翻倒",
-        "outside": "离开通道", "nonfinite": "仿真异常", "skipped": "手动跳过"
+        "outside": "离开通道", "track_fall": "履带侧翻", "stuck": "停滞", "nonfinite": "仿真异常", "skipped": "手动跳过"
     }[result]
     return (
         f"**验证：** {episode+1}/{args.episodes} · {result_text}\n\n"
@@ -56,7 +58,8 @@ def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, 
         f"**成功率：** {stats['successes']}/{stats['completed']} "
         f"({stats['success_rate']:.1%})\n\n"
         f"超时 {stats['failures']['timeout']} · 翻倒 {stats['failures']['fall']} · "
-        f"越界 {stats['failures']['outside']}"
+        f"履带侧翻 {stats['failures']['track_fall']} · 越界 {stats['failures']['outside']} · "
+        f"停滞 {stats['failures']['stuck']}"
     )
 
 
@@ -66,7 +69,10 @@ def main():
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--seed", type=int, default=1000003, help="Independent validation seed stream")
     p.add_argument("--episodes", type=int, default=20)
+    p.add_argument("--terrain_mode", choices=("obstacles", "corridor"), default=None)
     p.add_argument("--obstacles", type=int, default=None)
+    p.add_argument("--stall_seconds", type=float, default=None)
+    p.add_argument("--stall_distance", type=float, default=None)
     p.add_argument("--episode_steps", type=int, default=None)
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8080)
@@ -85,8 +91,27 @@ def main():
         raise ValueError("Checkpoint controller differs; use a checkpoint with matching controls.")
     require_observation_version(checkpoint)
     train_cfg = checkpoint.get("args", {})
+    saved_rewards = checkpoint.get("reward_config", {})
+    if args.terrain_mode is None:
+        args.terrain_mode = train_cfg.get("terrain_mode", "obstacles" if train_cfg.get("obstacles", 12) else "corridor")
     if args.obstacles is None:
-        args.obstacles = int(train_cfg.get("obstacles", 12))
+        saved_count = int(train_cfg.get("obstacles", 12))
+        args.obstacles = saved_count if saved_count > 0 or args.terrain_mode == "corridor" else 12
+    if args.obstacles < 0:
+        p.error("Obstacle count must be nonnegative")
+    args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
+    if args.obstacles == 0:
+        args.terrain_mode = "corridor"
+    if args.stall_seconds is None:
+        args.stall_seconds = float(saved_rewards.get("stall_seconds", 10.0))
+    if args.stall_distance is None:
+        args.stall_distance = float(saved_rewards.get("stall_distance", 0.10))
+    if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):
+        p.error("Stall parameters must be finite and positive")
+    config = RewardConfig(**{**saved_rewards, "stall_seconds": args.stall_seconds,
+                             "stall_distance": args.stall_distance})
+    if checkpoint.get("reward_version") != REWARD_VERSION:
+        print("WARNING: checkpoint predates the new reward; evaluation uses the new terminal conditions.", flush=True)
     if args.episode_steps is None:
         args.episode_steps = int(train_cfg.get("episode_steps", 3500))
     if args.episodes < 1 or args.episode_steps < 1 or args.fps <= 0 or args.scan_point_size <= 0 or args.seed < 0 or args.obstacles < 0:
@@ -114,7 +139,9 @@ def main():
             sim = SnakeSim(corridor, 1, args.device, args.nconmax, args.njmax)
             try:
                 s = sim.state()
-                progress = max_progress = float(corridor.project(s[0, :2].cpu().numpy())[0])
+                stall_ref, _ = terrain.project(s[:, :2])
+                stall_age = torch.zeros(1, dtype=torch.long, device=args.device)
+                progress = max_progress = float(stall_ref[0])
                 total = corridor.goal_station - 1.15
                 result = "timeout"
                 elapsed = 0.0
@@ -143,22 +170,26 @@ def main():
                             deadline = time.monotonic()
                             continue
                         a = actor(observe(s, terrain, geometry))
-                        nxt, _ = sim.step(a)
+                        nxt, force = sim.step(a)
                         step += 1
                         elapsed = step*DT
                         if not torch.isfinite(nxt).all():
                             result = "nonfinite"
                             break
-                        _, done, success = reward(s, nxt, a, terrain, geometry)
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config)
+                        stall_ref, stall_age, stuck = advance_stall(
+                            torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
+                        )
                         s = nxt
-                        # Progress uses the same centerline as training.
-                        station, distance = terrain.project(s[:, :2])
-                        progress = float(station[0])
+                        # Transfer the progress and terminal diagnostics once.
+                        progress, success, base_fall, track_fall, outside, stalled = torch.stack((
+                            outcome.progress[0], outcome.success[0], outcome.base_fall[0],
+                            outcome.track_fall[0], outcome.outside[0], stuck[0],
+                        )).tolist()
                         max_progress = max(max_progress, progress)
-                        if bool(done[0]):
-                            result = "success" if bool(success[0]) else (
-                                "outside" if float(distance[0]) > 0.7 else "fall"
-                            )
+                        if success or base_fall or track_fall or outside or stalled:
+                            result = ("success" if success else "fall" if base_fall else
+                                      "track_fall" if track_fall else "outside" if outside else "stuck")
                             break
                         if viewer:
                             now = time.monotonic()

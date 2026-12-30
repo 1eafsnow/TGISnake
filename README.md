@@ -65,6 +65,42 @@ python scripts/train.py --device cuda:0 --num_envs 8 --iterations 500 --log_dir 
 python scripts/train.py --device cuda:0 --num_envs 32 --seed 42 --obstacles 12 --log_dir logs/corridor
 ```
 
+### 两种训练地图模式
+
+仅弯曲通道（无障碍物，仍然每轮随机生成弯道和墙壁）：
+
+```bash
+python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode corridor --log_dir logs/corridor_only
+```
+
+随机障碍物（默认，5–20 cm；数量由 --obstacles 指定）：
+
+```bash
+python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode obstacles --obstacles 12 --log_dir logs/obstacles
+```
+
+可先训练无障碍通道，再用 --resume 加载 checkpoint 继续障碍训练；--iterations 为累计目标迭代数，恢复时请显式指定地图模式。网络输入、状态及模型维度不变，旧 checkpoint 可以继续加载，但奖励改变后需要重新适应，旧训练成绩不可直接比较。验证默认使用 checkpoint 地图模式、障碍物数量和停滞阈值，支持命令行 --terrain_mode、--obstacles、--stall_seconds、--stall_distance 覆盖。
+
+### 奖励与终止（corridor_v2）
+
+参数集中于 tgi_snake/reward_config.py。原有前进、成功、失败、时间、墙壁侵入、动作幅度与平滑奖励保留，新增以下项（每个 20 ms 控制周期）：
+
+| 项目 | 默认值 | 说明 |
+|---|---:|---|
+| 履带横滚 | 0.03 | 两履带 mean(1-cos(roll))；近垂直时忽略不可靠的横滚角，俯仰不直接惩罚 |
+| 履带侧翻 | 75° / -8 | 任意履带可靠横滚角超阈值则失败；与原 base 翻倒/越界失败不重复扣分 |
+| 非履带碰撞 | 0.08 | 几何体平均净接触力幅值超过 5 N 的部分求和 / 100 N，限幅 3；保留 base_link_pad 和 track_pad 为允许接触 |
+| 关节力矩 | 0.025 | 四实体关节末步 PI 力矩重建值除以 60 Nm 后的均方；不是实际积分能耗 |
+| 履带滑移 | 0.08 | 接触力加权、局部 +X 表面速度加几何代表点切向速度，按最大履带线速度归一化后平方限幅；是纵向滑移代理量 |
+| 停滞 | 10 s / 0.10 m / -5 | 在最近一次有效进度之后连续未增加 0.10 m 则终止；后退/摆动不重计时；成功和其他失败优先 |
+
+真实奖励使用 Newton 返回的每几何体平均净接触力；想象奖励使用世界模型预测力。力矩和滑移均使用相同的可微代理，净力可能因多个接触方向抵消，不能替代逐接触点传感器。Replay 额外保留停滞参考进度和步数，想象 rollout 从采样时的计时状态开始；Actor 观察维度不变（计时器不直接作为观察输入）。
+地图结束日志新增失败原因与最高通道完成率平均值（0–1），以及各项未经奖励权重乘法的平均代价。checkpoint 保存仍静默。
+
+### 性能
+
+合并严格直线段的投影计算（保留所有弯道原始弦段），复用想象 rollout 的观察，减少 replay 布尔索引同步，前后等段数履带控制批量计算，缓存每控制周期内可复用的张量视图和索引，Adam 使用 foreach。停滞终止减少同步地图轮次等待。未降低物理 1 ms 子步或求解迭代数。可选 `--fast_matmul` 允许学习与 FK 的 float32 矩阵乘法降低内部精度；默认关闭。实际 GPU 加速幅度需要在 Thor 实测。
+
 可逐步增加并行环境数量；所有环境通过 Newton 单一批量 solver 并行，而非逐个启动 CPU MuJoCo。
 默认每批并行 episode 使用同一张随机地图，各环境拥有独立状态、动作、履带速度和接触。
 当所有并行 episode 成功、失败或超时后，生成新随机通道，并重建一次 Newton 批量 solver。
@@ -117,7 +153,7 @@ python scripts/validate.py --checkpoint logs/corridor/latest.pt --episodes 100 -
   障碍物有间隔且不侵入起终点，部分偏置可绕过，较宽的障碍需要越障。
 - 地形高度查询栅格：4 cm，仿真碰撞几何由同一组 box 生成，不以栅格替代实体墙。
 - 目标：达到通道尾端；基于中心线弧长进度奖励、侧墙侵入惩罚、动作幅值与平滑惩罚。
-  翻倒、严重离开通道、超时终止。墙碰撞本身不会立刻结束，允许纠正。
+  base 翻倒、履带侧翻、严重离开通道、停滞或超时终止。墙碰撞本身不会立刻结束，允许纠正。
 - 地形生成：tgi_snake/terrain.py。
 
 ## 6. 六电机定义

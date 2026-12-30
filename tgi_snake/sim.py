@@ -78,6 +78,14 @@ class SnakeSim:
         ids = np.array([[np.where(mapping[w] == shape_ids[w,k])[0][0] for k in range(len(NAMES))] for w in range(num_envs)])
         self.gids = self.tensor(ids,torch.long)
         self.world = torch.arange(num_envs,device=device)[:,None]
+        self.pad_indices = [self.tensor(pads, torch.long) for pads in PADS]
+        self.pad_gids = [self.gids.index_select(1, pads) for pads in self.pad_indices]
+        self.equal_pad_counts = len(PADS[0]) == len(PADS[1])
+        if self.equal_pad_counts:
+            self.pads_per_track = len(PADS[0])
+            self.flat_pads = torch.cat(self.pad_indices)
+            self.flat_pad_gids = torch.cat(self.pad_gids, dim=1)
+        self.contact_range = torch.arange(self.d.naconmax, device=device)
         self.glookup = torch.full((num_envs,self.solver.mj_model.ngeom),-1,device=device,dtype=torch.long)
         self.glookup[self.world,self.gids] = torch.arange(len(NAMES),device=device)
         self.contact_ids = wp.array(np.arange(self.d.naconmax,dtype=np.int32),device=device)
@@ -117,20 +125,24 @@ class SnakeSim:
         if mask is None:
             mask = torch.ones(self.n,dtype=torch.bool,device=self.device)
         with self.stream():
+            indices = mask.nonzero(as_tuple=True)[0]
+            q_indices = torch.cat((self.rootq.index_select(0, indices),
+                                   self.qidx.index_select(0, indices)), dim=1)
+            d_indices = torch.cat((self.rootd.index_select(0, indices),
+                                   self.didx.index_select(0, indices)), dim=1)
             for state in (self.a,self.b):
-                for arr, initial, root, jidx in ((state.joint_q,self.initial_q,self.rootq,self.qidx),
-                                                  (state.joint_qd,self.initial_d,self.rootd,self.didx)):
+                for arr, initial, idx in ((state.joint_q, self.initial_q, q_indices),
+                                          (state.joint_qd, self.initial_d, d_indices)):
                     v = self.view(arr)
-                    idx = torch.cat((root[mask],jidx[mask]),dim=1)
                     v[idx] = initial[idx]
                 self.newton.eval_fk(self.model,state.joint_q,state.joint_qd,state)
-            self.omega[mask] = 0
-            self.integral[mask] = 0
-            self.action[mask] = 0
-            self.load[mask] = 0
-            self.steps[mask] = 0
+            self.omega[indices] = 0
+            self.integral[indices] = 0
+            self.action[indices] = 0
+            self.load[indices] = 0
+            self.steps[indices] = 0
             if hasattr(self.d,"qacc_warmstart"):
-                self.view(self.d.qacc_warmstart)[mask] = 0
+                self.view(self.d.qacc_warmstart)[indices] = 0
         return self.state()
 
     def state(self):
@@ -149,7 +161,7 @@ class SnakeSim:
         c = self.d.contact
         worlds = self.view(c.worldid).long().clamp(0,self.n-1)
         geoms = self.view(c.geom).long()
-        valid = torch.arange(self.d.naconmax,device=self.device) < self.view(self.d.nacon).reshape(-1)[0]
+        valid = self.contact_range < self.view(self.d.nacon).reshape(-1)[0]
         force = self.view(self.contact_wrench)[:,:3]
         out = torch.zeros_like(self.load).reshape(-1,3)
         for k,sign in ((0,-1),(1,1)):
@@ -166,26 +178,44 @@ class SnakeSim:
         target = self.action*self.scale
         total = torch.zeros_like(self.load)
         with self.stream():
+            desired = target[:, [0, 5]]
+            sv = self.view(self.m.geom_surfacevel)
+            joint_f = self.view(self.control.joint_f)
+            qa, qb = self.view(self.a.joint_q), self.view(self.b.joint_q)
+            da, db = self.view(self.a.joint_qd), self.view(self.b.joint_qd)
             for _ in range(round(DT/PHYSICS_DT)):
-                q = self.view(self.a.joint_q)[self.qidx]
-                dq = self.view(self.a.joint_qd)[self.didx]
+                q = qa[self.qidx]
+                dq = da[self.didx]
                 torque, self.integral = joint_torque(
                     torch, target[:, 1:5], q, dq, self.integral, PHYSICS_DT
                 )
-                self.view(self.control.joint_f)[self.didx] = torque
-                desired = target[:,[0,5]]
-                sv = self.view(self.m.geom_surfacevel)
+                joint_f[self.didx] = torque
                 # Local +X of each pad follows the belt around both arcs.
                 # Contact load projects onto each pad's actual world tangent.
-                axes = self.view(self.d.geom_xmat).reshape(self.n,-1,3,3)[self.world,self.gids,: ,0]
-                for k,pads in enumerate(PADS):
-                    load = TRACK_RADIUS * (self.load[:, pads] * axes[:, pads]).sum((1, 2))
-                    self.omega[:, k], _ = track_step(
-                        torch, desired[:, k], self.omega[:, k], load, PHYSICS_DT
+                axes = self.view(self.d.geom_xmat).reshape(self.n, -1, 3, 3)
+                if self.equal_pad_counts:
+                    tangent = axes[self.world, self.flat_pad_gids, :, 0]
+                    projected = self.load.index_select(1, self.flat_pads) * tangent
+                    load = TRACK_RADIUS * projected.reshape(self.n, 2, self.pads_per_track, 3).sum((2, 3))
+                    self.omega, _ = track_step(
+                        torch, desired, self.omega, load, PHYSICS_DT
                     )
-                    sv[self.world, self.gids[:, pads], 0] = TRACK_RADIUS * self.omega[:, k, None]
+                    belt_velocity = (TRACK_RADIUS * self.omega[:, :, None]).expand(
+                        -1, -1, self.pads_per_track
+                    ).reshape(self.n, -1)
+                    sv[self.world, self.flat_pad_gids, 0] = belt_velocity
+                else:
+                    for k, (pads, gids) in enumerate(zip(self.pad_indices, self.pad_gids)):
+                        tangent = axes[self.world, gids, :, 0]
+                        load = TRACK_RADIUS * (self.load.index_select(1, pads) * tangent).sum((1, 2))
+                        self.omega[:, k], _ = track_step(
+                            torch, desired[:, k], self.omega[:, k], load, PHYSICS_DT
+                        )
+                        sv[self.world, gids, 0] = TRACK_RADIUS * self.omega[:, k, None]
                 self.solver.step(self.a,self.b,self.control,None,PHYSICS_DT)
                 self.a,self.b = self.b,self.a
+                qa, qb = qb, qa
+                da, db = db, da
                 self.load = self.forces()
                 total += self.load
         self.steps += 1

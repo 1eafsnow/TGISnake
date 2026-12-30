@@ -5,7 +5,13 @@ from torch import nn
 import torch.nn.functional as F
 from .model import BODIES, JOINTS, SOURCE
 from .sim import GEOMS, NAMES, DT
-from .control import TRACK_SPEED_LIMIT, filter_action
+from .control import (
+    TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
+    POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
+)
+from .reward_config import RewardConfig
+from typing import NamedTuple
+import math
 from .scan_config import OBS, scan_grid
 import xml.etree.ElementTree as ET
 
@@ -50,6 +56,19 @@ class Terrain(nn.Module):
         self.register_buffer("stations",torch.tensor(corridor.stations,dtype=torch.float32))
         self.register_buffer("goal",torch.tensor(corridor.goal,dtype=torch.float32))
         self.goal_station = corridor.goal_station
+        # Merge only consecutive straight centerline chords. Arc vertices stay
+        # intact, so nearest-segment geometry and arc-length interpolation agree.
+        keep = np.ones(len(corridor.points), dtype=bool)
+        change = np.abs(np.diff(corridor.angles)) > 1e-10
+        keep[1:-1] = change[:-1] | change[1:]
+        path = corridor.points[keep]
+        stations = corridor.stations[keep]
+        delta = np.diff(path, axis=0)
+        self.register_buffer("project_start", torch.tensor(path[:-1], dtype=torch.float32))
+        self.register_buffer("project_delta", torch.tensor(delta, dtype=torch.float32))
+        self.register_buffer("project_inv_len2", torch.tensor(1 / (delta * delta).sum(-1), dtype=torch.float32))
+        self.register_buffer("project_station", torch.tensor(stations[:-1], dtype=torch.float32))
+        self.register_buffer("project_ds", torch.tensor(np.diff(stations), dtype=torch.float32))
 
     def query(self,xy):
         b = xy.shape[0]
@@ -59,18 +78,18 @@ class Terrain(nn.Module):
         return h.reshape(xy.shape[:-1])
 
     def project(self,xy):
-        d = self.points[1:]-self.points[:-1]
-        v = xy[...,None,:]-self.points[:-1]
-        t = (v*d).sum(-1)/d.square().sum(-1)
-        t = t.clamp(0,1)
-        dist = (v-t[...,None]*d).square().sum(-1)
-        idx = dist.argmin(-1)
-        val = torch.gather(t,-1,idx[...,None]).squeeze(-1)
-        station = self.stations[idx]+val*(self.stations[idx+1]-self.stations[idx])
-        return station, torch.gather(dist,-1,idx[...,None]).squeeze(-1).clamp_min(1e-8).sqrt()
+        d = self.project_delta
+        v = xy[..., None, :] - self.project_start
+        t = ((v * d).sum(-1) * self.project_inv_len2).clamp(0, 1)
+        distance = (v - t[..., None] * d).square().sum(-1)
+        minimum, idx = distance.min(-1)
+        val = torch.gather(t, -1, idx[..., None]).squeeze(-1)
+        station = self.project_station[idx] + val * self.project_ds[idx]
+        return station, minimum.clamp_min(1e-8).sqrt()
 
-    def lookahead(self,xy):
-        station,_ = self.project(xy)
+    def lookahead(self, xy, station=None):
+        if station is None:
+            station, _ = self.project(xy)
         target = (station+1.5).clamp(max=self.goal_station)
         idx = torch.searchsorted(self.stations,target.contiguous()).clamp(1,len(self.stations)-1)
         t = (target-self.stations[idx-1])/(self.stations[idx]-self.stations[idx-1])
@@ -94,7 +113,17 @@ class Geometry(nn.Module):
         reg("joint_pos",[attr(j,"pos","0 0 0") for j in joints])
         reg("joint_axis",[attr(j,"axis","0 0 1") for j in joints])
         points = []
-        for b,g in GEOMS:
+        pad_axes = []
+        pad_indices = []
+        pad_belts = []
+        nontrack = []
+        for i, (b, g) in enumerate(GEOMS):
+            if g.get("class") == "track_pad":
+                pad_indices.append(i)
+                pad_belts.append(0 if b == "front_track" else 1)
+                pad_axes.append(np.array(quat_matrix(attr(g, "quat", "1 0 0 0")))[:, 0])
+            elif g.get("name") != "base_link_pad":
+                nontrack.append(i)
             pos = np.asarray(attr(g,"pos","0 0 0"))
             if g.get("fromto"):
                 pos = np.asarray(attr(g,"fromto","")).reshape(2,3).mean(0)
@@ -104,9 +133,16 @@ class Geometry(nn.Module):
                 size = attr(g,"size","0 0 0")
                 points.append(pos+r@np.array([0,0,-size[-1]]))
         reg("geom_points",points)
+        reg("pad_axes", pad_axes)
+        self.register_buffer("pad_indices", torch.tensor(pad_indices, dtype=torch.long))
+        self.register_buffer("pad_belts", torch.tensor(pad_belts, dtype=torch.long))
+        self.register_buffer("nontrack_indices", torch.tensor(nontrack, dtype=torch.long))
+        self.register_buffer("track_bodies", torch.tensor(
+            [BODIES.index("front_track"), BODIES.index("back_track")], dtype=torch.long
+        ))
         reg("scan", scan_grid())
 
-    def positions(self,s):
+    def kinematics(self, s):
         p,r = s[:,:3],s[:,3:12].reshape(-1,3,3)
         ps,rs = [p],[r]
         for i,parent in enumerate(self.parents):
@@ -115,9 +151,14 @@ class Geometry(nn.Module):
             rr = base@exp(s[:,18+i:19+i]*self.joint_axis[i])
             ps.append(jp-mv(rr,self.joint_pos[i]))
             rs.append(rr)
-        p = torch.stack(ps,1)[:,self.geom_bodies]
-        r = torch.stack(rs,1)[:,self.geom_bodies]
-        return p+mv(r,self.geom_points)
+        body_p = torch.stack(ps, 1)
+        body_r = torch.stack(rs, 1)
+        geom_r = body_r[:, self.geom_bodies]
+        points = body_p[:, self.geom_bodies] + mv(geom_r, self.geom_points)
+        return points, body_r, geom_r
+
+    def positions(self, s):
+        return self.kinematics(s)[0]
 
 
 def terrain_scan(s, terrain, geometry):
@@ -142,8 +183,8 @@ def observe(s,terrain,geometry):
     # 29 proprio dimensions: 9 base + 20 joint/belt/controller state.
     _, sampled_height, front, side = terrain_scan(s, terrain, geometry)
     height = sampled_height - s[:, 2:3]
-    delta = terrain.lookahead(s[:,:2])-s[:,:2]
     progress,dist = terrain.project(s[:,:2])
+    delta = terrain.lookahead(s[:,:2], progress)-s[:,:2]
     goal_features = torch.stack(((delta*front).sum(-1),(delta*side).sum(-1),
                                   (terrain.goal_station-progress)/20,dist,s[:,2]),-1)
     return torch.cat((local,height,goal_features),-1)
@@ -171,13 +212,15 @@ class WorldModel(nn.Module):
         nn.init.zeros_(self.dynamics[-1].weight)
         nn.init.zeros_(self.dynamics[-1].bias)
 
-    def forward(self,s,a,terrain,geometry):
+    def forward(self,s,a,terrain,geometry, observation=None):
         xyz = geometry.positions(s)
         h = terrain.query(xyz[...,:2])
         # Contact geometry uses terrain heights plus relative pad position.
         local = xyz-s[:,None,:3]
         geo = torch.stack((local[...,0],local[...,1],xyz[...,2]-h),-1)
-        x = self.trunk(torch.cat((observe(s,terrain,geometry),a,geo.flatten(1)),-1))
+        if observation is None:
+            observation = observe(s, terrain, geometry)
+        x = self.trunk(torch.cat((observation, a, geo.flatten(1)), -1))
         force = self.contact(x).reshape(-1,CONTACT,3)*50
         d = self.dynamics(torch.cat((x,force.flatten(1)/50),-1))
         r = s[:,3:12].reshape(-1,3,3)
@@ -190,18 +233,81 @@ class WorldModel(nn.Module):
         return nxt,force
 
 
-def reward(s,nxt,a,terrain,geometry):
-    p0,_ = terrain.project(s[:,:2])
-    p1,dist = terrain.project(nxt[:,:2])
-    end = torch.linalg.norm(nxt[:,:2]-terrain.goal,dim=-1)
-    success = (p1>=terrain.goal_station-0.15)&(end<0.35)
-    # Probe points include all track pads and shell collision bodies.
-    pts = geometry.positions(nxt)
-    _, lateral = terrain.project(pts[...,:2])
-    wall = (lateral-0.46).clamp_min(0).mean(-1)
-    fallen = (nxt[:,11]<0.25)|(nxt[:,2]<0.035)|(nxt[:,2]>1.2)
-    outside = dist>0.7
-    success = success & ~fallen & ~outside
-    done = success|fallen|outside
-    r = 8*(p1-p0)-0.015-1.8*wall-0.01*a.square().mean(-1)-0.015*(a-s[:,28:34]).square().mean(-1)
-    return r+15*success.float()-8*(fallen|outside).float(),done,success
+class RewardResult(NamedTuple):
+    value: torch.Tensor
+    done: torch.Tensor
+    success: torch.Tensor
+    progress: torch.Tensor
+    base_fall: torch.Tensor
+    track_fall: torch.Tensor
+    outside: torch.Tensor
+    roll_cost: torch.Tensor
+    collision_cost: torch.Tensor
+    effort_cost: torch.Tensor
+    slip_cost: torch.Tensor
+
+
+def track_roll_cost(rotations, threshold_degrees):
+    # Roll about the longitudinal axis, independent of pitch. Near vertical
+    # the gravity projection onto the cross-section is too small to classify.
+    side_z = rotations[..., 2, 1]
+    up_z = rotations[..., 2, 2]
+    projection = (side_z.square() + up_z.square() + 1e-8).sqrt()
+    cosine = (up_z / projection).clamp(-1.0, 1.0)
+    reliable = projection > 0.25
+    cost = torch.where(reliable, 1.0 - cosine, 0.0).mean(-1)
+    fallen = (reliable & (cosine < math.cos(math.radians(threshold_degrees)))).any(-1)
+    return cost, fallen
+
+
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig()):
+    """Same differentiable reward for measured and predicted contact forces."""
+    old_points = geometry.positions(s)
+    points, body_r, geom_r = geometry.kinematics(nxt)
+    station, lateral = terrain.project(torch.cat((s[:, None, :2], nxt[:, None, :2], points[..., :2]), 1))
+    p0, p1 = station[:, 0], station[:, 1]
+    dist = lateral[:, 1]
+    end = torch.linalg.norm(nxt[:, :2] - terrain.goal, dim=-1)
+    success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
+    wall = (lateral[:, 2:] - 0.46).clamp_min(0).mean(-1)
+    base_fall = (nxt[:, 11] < 0.25) | (nxt[:, 2] < 0.035) | (nxt[:, 2] > 1.2)
+    roll, track_fall = track_roll_cost(body_r[:, geometry.track_bodies], config.track_fall_degrees)
+    outside = dist > 0.7
+    failure = base_fall | track_fall | outside
+    success = success & ~failure
+
+    # The force label is per-geometry mean net force in world coordinates.
+    # base_link_pad is an intentional support, not a shell collision.
+    magnitude = torch.linalg.vector_norm(force, dim=-1)
+    collision = ((magnitude[:, geometry.nontrack_indices] - config.contact_force_deadband)
+                 .clamp_min(0).sum(-1) / config.contact_force_scale).clamp_max(3.0)
+
+    # Reconstruct the saturated PI output from the end-of-step controller
+    # state. This is an effort proxy, not integrated electrical energy.
+    desired_q = nxt[:, 29:33] * Q_TARGET_LIMIT
+    desired_dq = (POSITION_KP * (desired_q - nxt[:, 18:22])).clamp(
+        -JOINT_SPEED_LIMIT, JOINT_SPEED_LIMIT
+    )
+    torque = (VELOCITY_KP * (desired_dq - nxt[:, 22:26])
+              + nxt[:, 34:38] * JOINT_TORQUE_LIMIT).clamp(-JOINT_TORQUE_LIMIT, JOINT_TORQUE_LIMIT)
+    effort = (torque / JOINT_TORQUE_LIMIT).square().mean(-1)
+
+    # The moving surface runs along each pad's local +X. Ground-relative
+    # tangential velocity is pad-point motion plus belt surface velocity.
+    pad = geometry.pad_indices
+    axis = mv(geom_r[:, pad], geometry.pad_axes)
+    point_velocity = (points[:, pad] - old_points[:, pad]) / DT
+    tangential = (point_velocity * axis).sum(-1)
+    belt_velocity = TRACK_RADIUS * nxt[:, 26:28][:, geometry.pad_belts]
+    contact_weight = (magnitude[:, pad].detach() / config.slip_contact_scale).clamp(0, 1)
+    slip = (((tangential + belt_velocity) / (TRACK_RADIUS * TRACK_SPEED_LIMIT))
+            .square().clamp_max(4.0) * contact_weight).sum(-1) / contact_weight.sum(-1).clamp_min(1.0)
+
+    value = (config.progress * (p1 - p0) - config.time - config.wall * wall
+             - config.action * a.square().mean(-1)
+             - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
+             - config.track_roll * roll - config.nontrack_contact * collision
+             - config.joint_effort * effort - config.belt_slip * slip
+             + config.success * success.float() - config.failure * failure.float())
+    return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
+                        roll, collision, effort, slip)

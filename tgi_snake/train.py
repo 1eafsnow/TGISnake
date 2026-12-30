@@ -2,12 +2,14 @@
 import argparse
 from pathlib import Path
 import json
+import math
 import torch
 from .terrain import Corridor, episode_seed
 from .replay_history import MapHistory
-from .sim import SnakeSim
+from .sim import DT, SnakeSim
 from .control import CONTROL_VERSION
 from .training_stats import TrainingStats
+from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
 from .scan_config import OBSERVATION_VERSION, observation_spec, require_observation_version
 from .learning import Terrain, Geometry, Actor, WorldModel, mlp, OBS, STATE, CONTACT, observe, reward
 
@@ -18,21 +20,25 @@ class Replay:
         self.a = torch.empty((size, 6), device=device)
         self.n = torch.empty_like(self.s)
         self.f = torch.empty((size, CONTACT, 3), device=device)
+        self.stall_reference = torch.empty(size, device=device)
+        self.stall_age = torch.empty(size, dtype=torch.long, device=device)
         self.size = size
         self.history = MapHistory(size, max_maps, seed)
 
-    def push(self, s, a, n, f, round_index, terrain):
-        if not len(s):
+    def push(self, s, a, n, f, ref, age, indices, round_index, terrain):
+        count = len(indices)
+        if not count:
             return
-        idx = (torch.arange(len(s), device=s.device) + self.history.total) % self.size
-        for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f)):
-            dst[idx] = src
-        self.history.append(round_index, len(s), terrain)
+        idx = (torch.arange(count, device=s.device) + self.history.total) % self.size
+        for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f),
+                         (self.stall_reference, ref), (self.stall_age, age)):
+            dst[idx] = src.index_select(0, indices)
+        self.history.append(round_index, count, terrain)
 
     def sample(self, batch):
         span = self.history.choose()
         i = torch.randint(span.start, span.stop, (batch,), device=self.s.device) % self.size
-        return self.s[i], self.a[i], self.n[i], self.f[i], span.terrain
+        return self.s[i], self.a[i], self.n[i], self.f[i], span.terrain, self.stall_reference[i], self.stall_age[i]
 
 
 def optimize(loss,opt,params):
@@ -47,7 +53,13 @@ def main():
     p.add_argument("--device",default="cuda:0")
     p.add_argument("--num_envs",type=int,default=32)
     p.add_argument("--seed",type=int,default=42)
-    p.add_argument("--obstacles",type=int,default=12)
+    p.add_argument("--terrain_mode", choices=("obstacles", "corridor"), default="obstacles",
+                   help="Random obstacles or curved corridor with no obstacles")
+    p.add_argument("--obstacles", type=int, default=12)
+    p.add_argument("--stall_seconds", type=float, default=10.0)
+    p.add_argument("--stall_distance", type=float, default=0.10)
+    p.add_argument("--fast_matmul", action="store_true",
+                   help="Allow reduced-precision float32 matrix multiplication in learning and FK")
     p.add_argument("--iterations",type=int,default=30000)
     p.add_argument("--ckpt_every", type=int, default=100,
                    help="Save latest.pt every N completed iterations (always save the final iteration)")
@@ -72,6 +84,14 @@ def main():
         p.error("--ckpt_every must be a positive integer")
     if args.seed < 0 or args.obstacles < 0:
         p.error("Seed and obstacle count must be nonnegative")
+    if not all(math.isfinite(v) and v > 0 for v in (args.stall_seconds, args.stall_distance)):
+        p.error("Stall time and distance must be finite and positive")
+    args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
+    if args.obstacles == 0:
+        args.terrain_mode = "corridor"
+    config = RewardConfig(stall_seconds=args.stall_seconds, stall_distance=args.stall_distance)
+    if args.fast_matmul:
+        torch.set_float32_matmul_precision("high")
     # Suppress routine Warp initialization/module-load messages, not warnings.
     import warp as wp
     if hasattr(wp, "LOG_WARNING") and hasattr(wp.config, "log_level"):
@@ -84,7 +104,7 @@ def main():
     log.mkdir(parents=True,exist_ok=True)
     geom = Geometry().to(dev)
     actor,wm,critic = Actor().to(dev),WorldModel().to(dev),mlp(OBS,1).to(dev)
-    oa,ow,oc = [torch.optim.Adam(m.parameters(),lr=lr) for m,lr in ((actor,1e-4),(wm,3e-4),(critic,3e-4))]
+    oa,ow,oc = [torch.optim.Adam(m.parameters(), lr=lr, foreach=True) for m,lr in ((actor,1e-4),(wm,3e-4),(critic,3e-4))]
     start = 0
     round_index = 0
     if args.resume:
@@ -92,13 +112,18 @@ def main():
         if ck.get("control_version") != CONTROL_VERSION:
             raise ValueError("Checkpoint controller differs; start a new training run.")
         require_observation_version(ck)
+        if ck.get("reward_version") != REWARD_VERSION:
+            import warnings
+            warnings.warn("Resuming a checkpoint trained with a different reward; "
+                          "the policy and critic must adapt to the new objective.")
         for key,m in (("actor",actor),("world_model",wm),("critic",critic)):
             m.load_state_dict(ck[key])
         for o,k in ((oa,"actor_opt"),(ow,"wm_opt"),(oc,"critic_opt")):
             o.load_state_dict(ck[k])
         start = ck["iteration"]+1
         round_index = int(ck.get("round_index", -1)) + 1
-    (log/"config.json").write_text(json.dumps({**vars(args), "observation": observation_spec()}, indent=2))
+    (log/"config.json").write_text(json.dumps({**vars(args), "observation": observation_spec(),
+                                                    "reward_version": REWARD_VERSION, "reward": config.spec()}, indent=2))
     replay = Replay(max(args.buffer, args.num_envs), dev, args.max_replay_maps, args.seed)
     stats = TrainingStats(args.num_envs, dev)
     completed_iterations = start
@@ -108,12 +133,18 @@ def main():
     terrain = None
     s = None
     active = None
+    active_indices = None
+    stall_ref = None
+    stall_age = None
 
     def new_round():
-        nonlocal sim, terrain, s, active, map_seed
+        nonlocal sim, terrain, s, active, map_seed, active_indices, stall_ref, stall_age
         if sim is not None and args.fixed_map:
             s = sim.reset()
             active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
+            active_indices = torch.arange(args.num_envs, device=dev)
+            stall_ref, _ = terrain.project(s[:, :2])
+            stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
             return
         if sim is not None:
             # Newton's compiled MJCF contains static walls. Rebuild only at
@@ -126,12 +157,15 @@ def main():
         sim = SnakeSim(corridor, args.num_envs, dev, args.nconmax, args.njmax)
         s = sim.state()
         active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
+        active_indices = torch.arange(args.num_envs, device=dev)
+        stall_ref, _ = terrain.project(s[:, :2])
+        stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
 
     new_round()
 
     @torch.no_grad()
     def collect(steps, random=False):
-        nonlocal s, active, round_index
+        nonlocal s, active, round_index, active_indices, stall_ref, stall_age
         for _ in range(steps):
             if random:
                 a = torch.rand((args.num_envs, 6), device=dev)*2-1
@@ -142,14 +176,22 @@ def main():
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            rewards, terminal, success = reward(s, nxt, a, terrain, geom)
+            result = reward(s, nxt, a, terrain, geom, f, config)
+            next_ref, next_age, stuck = advance_stall(
+                torch, result.progress, stall_ref, stall_age, result.done, config, DT
+            )
+            terminal = result.done | stuck
+            rewards = result.value - config.stall_penalty * stuck.float()
             done = terminal | (sim.steps >= args.episode_steps)
-            if not torch.isfinite(nxt[active]).all():
+            if not torch.isfinite(nxt.index_select(0, active_indices)).all():
                 raise FloatingPointError("Non-finite Newton state")
-            replay.push(s[active], a[active], nxt[active], f[active], round_index, terrain)
-            stats.record_step(rewards, active, terminal, done, success, sim.steps)
+            replay.push(s, a, nxt, f, stall_ref, stall_age, active_indices, round_index, terrain)
+            stats.record_step(rewards, active, terminal, done, result.success, sim.steps,
+                              result=result, stuck=stuck, goal_station=terrain.goal_station)
+            stall_ref, stall_age = next_ref, next_age
             active = active & ~done
-            if not active.any():
+            active_indices = active.nonzero(as_tuple=True)[0]
+            if len(active_indices) == 0:
                 phase = ("warmup" if warming_up else
                          "world_model_only" if completed_iterations < args.model_only else
                          "actor_critic")
@@ -160,6 +202,7 @@ def main():
                     length=sim.corridor.length,
                     bends=len(sim.corridor.headings) - 1,
                     fixed_map=args.fixed_map,
+                    terrain_mode=args.terrain_mode,
                     iteration=completed_iterations,
                     iterations=args.iterations,
                     phase=phase,
@@ -169,14 +212,14 @@ def main():
             else:
                 # Completed lanes do not begin additional episodes on the old
                 # map; reset their state to avoid instability while waiting.
-                s = sim.reset(~active) if not active.all() else nxt
+                s = sim.reset(~active) if len(active_indices) < args.num_envs else nxt
 
     collect(args.warmup, True)
     warming_up = False
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
-            x,a,y,f,model_terrain = replay.sample(args.batch)
+            x, a, y, f, model_terrain, _, _ = replay.sample(args.batch)
             pred,force = wm(x,a,model_terrain,geom)
             state_loss = (pred - y).square().mean()
             force_loss = ((force - f) / 50).square().mean()
@@ -184,23 +227,30 @@ def main():
             optimize(loss, ow, wm.parameters())
             stats.record_world(loss, state_loss, force_loss)
         if it>=args.model_only:
-            x,_,_,_,imag_terrain = replay.sample(args.batch)
+            x, _, _, _, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
             wm.requires_grad_(False)
             critic.requires_grad_(False)
             alive = torch.ones(len(x),device=dev)
             rs,vs,masks,continuations,obs = [],[],[],[],[]
+            ob = observe(x, imag_terrain, geom)
             for t in range(args.horizon):
-                ob = observe(x,imag_terrain,geom)
                 a = actor(ob)
-                y,_ = wm(x,a,imag_terrain,geom)
-                r,done,_ = reward(x,y,a,imag_terrain,geom)
+                y, predicted_force = wm(x, a, imag_terrain, geom, observation=ob)
+                result = reward(x, y, a, imag_terrain, geom, predicted_force, config)
+                imag_ref, imag_age, stuck = advance_stall(
+                    torch, result.progress, imag_ref, imag_age, result.done, config, DT
+                )
+                r = result.value - config.stall_penalty * stuck.float()
+                done = result.done | stuck
                 obs.append(ob)
                 rs.append(r)
                 masks.append(alive)
                 alive = alive*(~done)
                 continuations.append(alive)
-                vs.append(critic(observe(y,imag_terrain,geom)).squeeze(-1)*alive)
-                x = torch.where(alive[:,None].bool(),y,x)
+                next_ob = observe(y, imag_terrain, geom)
+                vs.append(critic(next_ob).squeeze(-1) * alive)
+                x = torch.where(alive[:, None].bool(), y, x)
+                ob = torch.where(alive[:, None].bool(), next_ob, ob)
             ret = vs[-1]
             targets = []
             for t in reversed(range(args.horizon)):
@@ -211,15 +261,16 @@ def main():
             stats.record_actor(actor_loss)
             wm.requires_grad_(True)
             critic.requires_grad_(True)
-            mask = torch.cat(masks).bool()
-            xx = torch.cat([v.detach() for v in obs])[mask]
-            yy = torch.cat([v.detach() for v in targets])[mask]
+            indices = torch.cat(masks).nonzero(as_tuple=True)[0]
+            xx = torch.cat([v.detach() for v in obs]).index_select(0, indices)
+            yy = torch.cat([v.detach() for v in targets]).index_select(0, indices)
             critic_loss = (critic(xx).squeeze(-1) - yy).square().mean()
             optimize(critic_loss, oc, critic.parameters())
             stats.record_critic(critic_loss)
         completed_iterations = it + 1
         if (it + 1) % args.ckpt_every == 0 or it + 1 == args.iterations:
             ck = dict(control_version=CONTROL_VERSION, observation_version=OBSERVATION_VERSION,
+                      reward_version=REWARD_VERSION, reward_config=config.spec(),
                       observation=observation_spec(), iteration=it,round_index=round_index,actor=actor.state_dict(),world_model=wm.state_dict(),critic=critic.state_dict(),
                       actor_opt=oa.state_dict(),wm_opt=ow.state_dict(),critic_opt=oc.state_dict(),args=vars(args))
             torch.save(ck,log/"latest.tmp")
