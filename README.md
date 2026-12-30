@@ -64,20 +64,20 @@ python scripts/train.py --device cuda:0 --num_envs 8 --iterations 500 --log_dir 
 正式训练：
 
 ```bash
-python scripts/train.py --device cuda:0 --num_envs 32 --seed 42 --obstacles 12 --log_dir logs/open
+python scripts/train.py --device cuda:0 --num_envs 32 --seed 42 --obstacles 20 --log_dir logs/open
 ```
 
 ### 地形与目标
 
-默认 `--terrain_mode open`：12×12 m 开放平地，无墙；每轮随机生成距离起点 3–5 m、方位随机的目标点，机器人初始航向与目标方位随机相差 ±45°。目标半径 0.5 m；默认 3500 控制步（70 s），可通过 --episode_steps 修改。默认 12 个随机箱体，5–20 cm 高，起点和目标保留空间，首个障碍放在直达目标的路径中部，其余随机分布。
+默认 `--terrain_mode open`：24×24 m 开放平地，无墙；每轮随机生成距离起点 3–10 m、方位随机的目标点，机器人初始朝向独立随机，目标可出现在相对机器人任意 360° 方向。目标半径 0.5 m；默认 3500 控制步（70 s），可通过 --episode_steps 修改。默认 20 个随机箱体，5–20 cm 高，起点和目标保留空间，首个障碍放在直达目标的路径中部，其余随机分布。
 
 ```bash
-python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obstacles 12 --log_dir logs/open
+python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obstacles 20 --log_dir logs/open
 python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obstacles 0 --log_dir logs/open_flat
 ```
 
 --arena_size、--goal_min_distance、--goal_max_distance 可调整开放地形和目标距离。保留旧模式 --terrain_mode obstacles（曲折通道+障碍）和 --terrain_mode corridor（曲折通道无障碍）。
-验证默认继承 checkpoint 中的地图参数。旧 checkpoint（含 ±180° 的 986 点版本）不兼容，必须重新训练。
+验证默认继承 checkpoint 中保存的地图参数（可通过 --arena_size 24 --goal_min_distance 3 --goal_max_distance 10 --obstacles 20 覆盖）。目标距离奖励与成功判定仍使用真实距离；Actor 的目标局部坐标保留 5 m 范数限幅以保持已有 checkpoint 的观测兼容性，远处仍保留正确方向。旧 checkpoint（含 ±180° 的 986 点版本）不兼容，必须重新训练。
 
 ### 奖励与终止（open_goal_ground_contact_v5）
 
@@ -140,7 +140,7 @@ python scripts/validate.py --device cuda:0 --checkpoint logs/open/latest.pt --ep
 页面显示当前地形、目标、真实碰撞体、986 点 TGI 扫描（可开关，支持 --hide_scan / --scan_point_size）、地图随机种子、时间、实际履带速度、当前进度、最远进度、成功率，并支持暂停、跟随和跳过地图。手动跳过不计入成功率。
 默认浏览器未连接时暂停仿真，无动态姿态上传；--run_without_client 可让验证继续执行。
 默认每回合完成后自动生成下一地图，全部验证结束后保留最后画面，以 Ctrl+C 关闭；--exit_on_finish 可自动退出。
---episode_steps 和 --obstacles 默认为 checkpoint 中保存的训练设置（缺失时 3500 和 12），可以手动覆盖。
+--episode_steps 和 --obstacles 默认为 checkpoint 中保存的训练设置（缺失时 3500 和 20），可以手动覆盖。
 验证报告默认保存 logs/validation/results.json，包含每轮种子、结果、耗时、最终/最大进度、汇总成功率及失败原因。可通过 --output 指定路径。
 --headless 可执行无网页的快速批量验证，不限实时速度。scripts/play.py 与 validate.py 是同一验证入口。
 
@@ -155,7 +155,7 @@ python scripts/validate.py --checkpoint logs/open/latest.pt --episodes 100 --see
 - 两侧墙高 1.00 m、厚 0.10 m，以约 12 cm 长的碰撞盒拼接。
 - 直段净宽严格为 1 m；弯道使用有限碰撞盒逼近圆弧，局部有毫米级近似偏差。
 - 通道两头开放，起点和目标位于端部内侧约 1.15 m，以容纳机器人身体。
-- 默认 12 个随机长方体障碍，高度 0.05–0.20 m，随机宽度、长度及横向偏移。
+- 默认 20 个随机长方体障碍，高度 0.05–0.20 m，随机宽度、长度及横向偏移。
   障碍物有间隔且不侵入起终点，部分偏置可绕过，较宽的障碍需要越障。
 - 地形高度查询栅格：4 cm，仿真碰撞几何由同一组 box 生成，不以栅格替代实体墙。
 - 目标：达到通道尾端；基于中心线弧长进度奖励、动作幅值与平滑惩罚。

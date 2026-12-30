@@ -3,7 +3,8 @@ import argparse
 import time
 import numpy as np
 import torch
-from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
+from .terrain import (DEFAULT_OBSTACLES, DEFAULT_ARENA_SIZE, DEFAULT_GOAL_MIN_DISTANCE,
+                      DEFAULT_GOAL_MAX_DISTANCE, add_terrain_arguments, terrain_from_args, episode_seed)
 from .model import BODIES, source_geometry
 from .sim import SnakeSim
 from .timing import DT, DEFAULT_PHYSICS_HZ, physics_substeps
@@ -43,8 +44,8 @@ def main():
     args = p.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True) if args.checkpoint else None
     train_cfg = checkpoint.get("args", {}) if checkpoint else {}
-    for name, default in (("terrain_mode", "open"), ("obstacles", 12), ("arena_size", 12.0),
-                          ("goal_min_distance", 3.0), ("goal_max_distance", 5.0)):
+    for name, default in (("terrain_mode", "open"), ("obstacles", DEFAULT_OBSTACLES), ("arena_size", DEFAULT_ARENA_SIZE),
+                          ("goal_min_distance", DEFAULT_GOAL_MIN_DISTANCE), ("goal_max_distance", DEFAULT_GOAL_MAX_DISTANCE)):
         if getattr(args, name) is None:
             setattr(args, name, train_cfg.get(name, default))
     if (not np.isfinite([args.speed, args.fps, args.scan_point_size, args.episode_seconds]).all()

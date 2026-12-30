@@ -1,4 +1,4 @@
-"""One-metre clear-width corridor, rounded bends and seeded box obstacles."""
+"""Seeded open navigation arenas and legacy one-metre corridors."""
 from dataclasses import dataclass
 import numpy as np
 
@@ -6,6 +6,10 @@ WIDTH = 1.0
 WALL_HEIGHT = 1.0
 WALL_THICKNESS = 0.10
 RESOLUTION = 0.04
+DEFAULT_OBSTACLES = 20
+DEFAULT_ARENA_SIZE = 24.0
+DEFAULT_GOAL_MIN_DISTANCE = 3.0
+DEFAULT_GOAL_MAX_DISTANCE = 10.0
 
 
 def episode_seed(base_seed, round_index):
@@ -34,7 +38,7 @@ class Corridor:
     is_open = False
     progress_start = 1.15
     spawn_heading = 0.0
-    def __init__(self, seed=42, obstacles=12, radius=1.5):
+    def __init__(self, seed=42, obstacles=DEFAULT_OBSTACLES, radius=1.5):
         if radius < 1.0:
             raise ValueError("Bend radius must be at least 1 m")
         rng = np.random.default_rng(seed)
@@ -176,8 +180,8 @@ class OpenTerrain:
     progress_start = 0.0
     goal_radius = 0.5
 
-    def __init__(self, seed=42, obstacles=12, arena_size=12.0,
-                 goal_min_distance=3.0, goal_max_distance=5.0):
+    def __init__(self, seed=42, obstacles=DEFAULT_OBSTACLES, arena_size=DEFAULT_ARENA_SIZE,
+                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE):
         if not (0 <= obstacles and 2.5 <= goal_min_distance <= goal_max_distance
                 and arena_size / 2 >= goal_max_distance + 0.75):
             raise ValueError("Require nonnegative obstacles, 2.5 <= goal_min <= goal_max and arena half-size >= goal_max + 0.75 m")
@@ -187,7 +191,8 @@ class OpenTerrain:
         self.spawn = np.zeros(2)
         bearing = rng.uniform(-np.pi, np.pi)
         direction = np.array([np.cos(bearing), np.sin(bearing)])
-        self.spawn_heading = bearing + rng.uniform(-np.pi / 4, np.pi / 4)
+        # Independent heading: a target may be ahead, sideways or directly behind.
+        self.spawn_heading = float(rng.uniform(-np.pi, np.pi))
         self.length = float(rng.uniform(goal_min_distance, goal_max_distance))
         self.goal = self.spawn + direction * self.length
         self.goal_station = self.length
@@ -225,8 +230,8 @@ class OpenTerrain:
     raster = Corridor.raster
 
 
-def make_terrain(mode, seed, obstacles, arena_size=12.0, goal_min_distance=3.0,
-                 goal_max_distance=5.0):
+def make_terrain(mode, seed, obstacles=DEFAULT_OBSTACLES, arena_size=DEFAULT_ARENA_SIZE,
+                 goal_min_distance=DEFAULT_GOAL_MIN_DISTANCE, goal_max_distance=DEFAULT_GOAL_MAX_DISTANCE):
     if mode == "open":
         return OpenTerrain(seed, obstacles, arena_size, goal_min_distance, goal_max_distance)
     if mode in ("corridor", "obstacles"):
@@ -236,9 +241,9 @@ def make_terrain(mode, seed, obstacles, arena_size=12.0, goal_min_distance=3.0,
 
 def add_terrain_arguments(parser, default_mode="open", inherit=False):
     parser.add_argument("--terrain_mode", choices=("open", "obstacles", "corridor"), default=default_mode)
-    parser.add_argument("--arena_size", type=float, default=None if inherit else 12.0)
-    parser.add_argument("--goal_min_distance", type=float, default=None if inherit else 3.0)
-    parser.add_argument("--goal_max_distance", type=float, default=None if inherit else 5.0)
+    parser.add_argument("--arena_size", type=float, default=None if inherit else DEFAULT_ARENA_SIZE)
+    parser.add_argument("--goal_min_distance", type=float, default=None if inherit else DEFAULT_GOAL_MIN_DISTANCE)
+    parser.add_argument("--goal_max_distance", type=float, default=None if inherit else DEFAULT_GOAL_MAX_DISTANCE)
 
 
 def terrain_from_args(args, seed):

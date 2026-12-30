@@ -4,7 +4,7 @@ from pathlib import Path
 import json
 import math
 import torch
-from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
+from .terrain import DEFAULT_OBSTACLES, add_terrain_arguments, terrain_from_args, episode_seed
 from .replay_history import MapHistory
 from .sim import DT, SnakeSim
 from .control import CONTROL_VERSION
@@ -58,7 +58,7 @@ def main():
     p.add_argument("--num_envs",type=int,default=32)
     p.add_argument("--seed",type=int,default=42)
     add_terrain_arguments(p)
-    p.add_argument("--obstacles", type=int, default=12)
+    p.add_argument("--obstacles", type=int, default=DEFAULT_OBSTACLES)
     p.add_argument("--physics_hz", type=int, default=DEFAULT_PHYSICS_HZ,
                    help="Physics frequency in Hz; must be a multiple of 50")
     p.add_argument("--stall_seconds", type=float, default=10.0)

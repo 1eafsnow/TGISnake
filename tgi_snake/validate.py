@@ -11,7 +11,8 @@ from .control import CONTROL_VERSION
 from .scan_config import observation_spec, require_observation_version
 from .learning import Actor, Geometry, Terrain, observe, reward
 from .sim import DT, SnakeSim
-from .terrain import add_terrain_arguments, terrain_from_args, episode_seed
+from .terrain import (DEFAULT_OBSTACLES, DEFAULT_ARENA_SIZE, DEFAULT_GOAL_MIN_DISTANCE,
+                      DEFAULT_GOAL_MAX_DISTANCE, add_terrain_arguments, terrain_from_args, episode_seed)
 from .reward_config import REWARD_VERSION, RewardConfig, advance_stall, obstacle_count
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
@@ -105,16 +106,17 @@ def main():
         p.error(str(error))
     saved_rewards = checkpoint.get("reward_config", {})
     if args.terrain_mode is None:
-        args.terrain_mode = train_cfg.get("terrain_mode", "obstacles" if train_cfg.get("obstacles", 12) else "corridor")
+        args.terrain_mode = train_cfg.get("terrain_mode", "open")
     if args.obstacles is None:
-        saved_count = int(train_cfg.get("obstacles", 12))
+        saved_count = int(train_cfg.get("obstacles", DEFAULT_OBSTACLES))
         args.obstacles = saved_count
     if args.obstacles < 0:
         p.error("Obstacle count must be nonnegative")
     args.obstacles = obstacle_count(args.terrain_mode, args.obstacles)
     if args.obstacles == 0 and args.terrain_mode == "obstacles":
         args.terrain_mode = "corridor"
-    for name, default in (("arena_size", 12.0), ("goal_min_distance", 3.0), ("goal_max_distance", 5.0)):
+    for name, default in (("arena_size", DEFAULT_ARENA_SIZE), ("goal_min_distance", DEFAULT_GOAL_MIN_DISTANCE),
+                          ("goal_max_distance", DEFAULT_GOAL_MAX_DISTANCE)):
         if getattr(args, name) is None:
             setattr(args, name, train_cfg.get(name, default))
     if args.stall_seconds is None:
