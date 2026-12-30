@@ -230,3 +230,11 @@ python -m compileall -q tgi_snake scripts tests
 
 参考：官方 https://github.com/leggedrobotics/terrain-grounded-imagination （tgi_anymal），
 Newton https://github.com/newton-physics/newton ，MuJoCo Warp https://github.com/google-deepmind/mujoco_warp 。
+
+### 目标方向速度与到达后静止奖励（v7）
+
+在原奖励基础上增加 `move_reward=0.75`（每秒）和 `settle_reward=1.0`（每秒），每步乘 0.02 秒。移动奖励仅在目标区外生效，鼓励以 0.15–1.20 m/s 的速度朝目标（旧通道模式朝路线前视点）行进，方向余弦以 0.5 为软阈值；实际使用平滑 sigmoid，不是硬速度限制。静止奖励仅在目标区内生效，通过机身线/角速度、四关节角速度以及两履带线速度的平方构造平滑指数奖励。已有前进进度、姿态、触地、打滑和其它代价保持不变。
+
+到达目标不再立即结束 episode：开阔地图仍使用 0.5 m 的目标半径，进入后需持续 0.5 s（25 控制步）满足机身线速度 ≤ 0.10 m/s、角速度 ≤ 0.35 rad/s，每关节角速度 ≤ 0.35 rad/s、每履带线速度 ≤ 0.10 m/s，才发放原成功奖励并结束。离开目标区或超出任意阈值清零计时；有效静止确认期间不触发停滞失败。超时及越界逻辑保持不变。训练真实轨迹、replay 中的静止计时、想象 rollout 和验证共用此规则；test 继续运行用于查看诊断，不因到达或其它惩罚自动重置。旧 v6 checkpoint 的网络结构兼容，可继续训练适应新奖励，测试/验证继续保留 v6 已保存的停滞时间设置。
+
+每轮地图打印 Motion：move_score 为目标区外的平均原始行进奖励分数，settle_score 为目标区内平均原始静止奖励分数（若未到达目标则打印 N/A），mean_speed_mps 为平均水平速度，goal_step_fraction 为目标区内步数比例。测试网页同步显示即时加权奖励及静止确认进度。

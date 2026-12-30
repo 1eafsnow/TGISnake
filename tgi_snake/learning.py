@@ -9,7 +9,8 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig, ground_contact_cost, posture_costs
+from .reward_config import (RewardConfig, ground_contact_cost, posture_costs,
+                            motion_rewards, advance_settle)
 from .floor_contact import GROUND_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
@@ -281,9 +282,14 @@ class RewardResult(NamedTuple):
     pitch_neutral_cost: torch.Tensor
     base_height_cost: torch.Tensor
     base_height_m: torch.Tensor
+    move_score: torch.Tensor
+    settle_score: torch.Tensor
+    speed_mps: torch.Tensor
+    inside_goal: torch.Tensor
+    settle_age: torch.Tensor
 
 
-def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground_force):
+def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground_force, settle_age):
     """Same differentiable reward for measured and predicted contact forces."""
     old_points = geometry.positions(s)
     points, body_r, geom_r, body_p = geometry.kinematics(nxt, return_body_positions=True)
@@ -293,7 +299,8 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground
     delta = terrain.goal - nxt[:, :2]
     end = torch.sqrt(delta.square().sum(-1) + 1e-8)
     if terrain.is_open:
-        success = end <= config.goal_radius
+        radius = config.goal_radius
+        inside_goal = end <= radius
         outside = ((nxt[:, :2] < terrain.arena_bounds[0]) |
                    (nxt[:, :2] > terrain.arena_bounds[1])).any(-1)
         facing = F.normalize(-nxt[:, 3:12].reshape(-1, 3, 3)[:, :2, 0], dim=-1)
@@ -301,13 +308,24 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground
         goal_bonus = DT * (config.goal_proximity / (1 + 0.25 * end.square())
                            + config.goal_facing * far * (facing * delta / end[:, None]).sum(-1))
     else:
-        success = (p1 >= terrain.goal_station - 0.15) & (end < 0.35)
+        radius = 0.35
+        inside_goal = (p1 >= terrain.goal_station - 0.15) & (end < radius)
         outside = dist > 0.7
         goal_bonus = torch.zeros_like(end)
     ground_cost, base_fall, track_fall = ground_contact_cost(torch, ground_force, config)
     # Grounded shells are a cost, never a terminal condition.
     failure = outside
-    success = success & ~failure
+    inside_goal = inside_goal & ~failure
+    direction = delta if terrain.is_open else terrain.lookahead(nxt[:, :2], p1) - nxt[:, :2]
+    move_score, settle_score, stopped = motion_rewards(
+        torch, nxt[:, 12:15], nxt[:, 15:18], nxt[:, 22:26],
+        TRACK_RADIUS * nxt[:, 26:28], direction, end, radius, config
+    )
+    move_score = torch.where(failure | inside_goal, 0.0, move_score)
+    settle_score = torch.where(inside_goal, settle_score, 0.0)
+    settle_age, success = advance_settle(torch, inside_goal, stopped, settle_age, config, DT)
+    motion_bonus = DT * (config.move_reward * move_score + config.settle_reward * settle_score)
+
 
     # The force label is per-geometry mean net force in world coordinates.
     # base_link_pad is an intentional support, not a shell collision.
@@ -361,7 +379,7 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground
         torch, pitch_delta, pitch_angles, base_height, roughness, config, Q_TARGET_LIMIT
     )
 
-    value = (config.progress * (p1 - p0) - config.time + goal_bonus
+    value = (config.progress * (p1 - p0) - config.time + goal_bonus + motion_bonus
              - config.action * a.square().mean(-1)
              - config.smoothness * (a - s[:, 28:34]).square().mean(-1)
              - config.ground_contact * ground_cost - config.nontrack_contact * collision
@@ -370,4 +388,5 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *, ground
              - config.base_height * height_cost
              + config.success * success.float() - config.failure * failure.float())
     return RewardResult(value, failure | success, success, p1, base_fall, track_fall, outside,
-                        ground_cost, collision, effort, slip, pitch_change, pitch_neutral, height_cost, base_height)
+                        ground_cost, collision, effort, slip, pitch_change, pitch_neutral, height_cost, base_height,
+                        move_score, settle_score, nxt[:, 12:14].norm(dim=-1), inside_goal, settle_age)

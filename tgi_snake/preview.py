@@ -153,7 +153,7 @@ def main():
     diagnostics = server.gui.add_markdown("等待惩罚诊断")
     mode_name = "checkpoint 策略" if actor is not None else "固定前进" if args.fixed_action else "平滑随机"
     saved_rewards = dict(checkpoint.get("reward_config", {})) if checkpoint else {}
-    if checkpoint and checkpoint.get("reward_version") != REWARD_VERSION:
+    if checkpoint and checkpoint.get("reward_version") not in (REWARD_VERSION, "open_goal_ground_contact_posture_v6"):
         saved_rewards["stall_seconds"] = RewardConfig().stall_seconds
     config = RewardConfig(**saved_rewards)
     shells = list(shell_handles)
@@ -168,10 +168,12 @@ def main():
     # Weighted penalties: ground, nontrack, effort, slip, action, change, time, stall, outside, retreat.
     penalties = torch.zeros(13, device=args.device)
     last_reward = torch.zeros(1, device=args.device)
+    motion = torch.zeros(3, device=args.device)
     state = sim.state()
     stall_ref, _ = terrain.project(state[:, :2])
     previous_progress = stall_ref.clone()
     stall_age = torch.zeros(1, device=args.device, dtype=torch.long)
+    settle_age = torch.zeros_like(stall_age)
     previous_flags = None
     @server.on_client_connect
     def camera(client):
@@ -199,6 +201,8 @@ def main():
             stall_ref, _ = terrain.project(state[:, :2])
             previous_progress = stall_ref.clone()
             stall_age.zero_()
+            settle_age.zero_()
+            motion.zero_()
             random_action.reset()
             action.zero_()
             peaks.zero_()
@@ -219,11 +223,15 @@ def main():
                 old_state = state
                 state, force = sim.step(action)
                 outcome = reward(old_state, state, action, terrain, geometry, force, config,
-                                 ground_force=sim.ground_force)
+                                 ground_force=sim.ground_force, settle_age=settle_age)
+                settle_age = outcome.settle_age
                 stall_ref, stall_age, stuck = advance_stall(
-                    torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
+                    torch, outcome.progress, stall_ref, stall_age, outcome.done | (settle_age > 0), config, DT
                 )
                 last_reward = outcome.value - config.stall_penalty * stuck.float()
+                motion = torch.stack((DT * config.move_reward * outcome.move_score[0],
+                                      DT * config.settle_reward * outcome.settle_score[0],
+                                      settle_age[0].float() * DT))
                 magnitude = torch.linalg.vector_norm(force[0, shell_indices], dim=-1)
                 signals = torch.cat((sim.ground_force[0], magnitude,
                                      torch.stack((outcome.slip_cost[0], outcome.effort_cost[0],
@@ -251,7 +259,7 @@ def main():
         now = time.monotonic()
         if server.get_clients() and now>=next_frame:
             # Transfer diagnostics only at viewer FPS, not each simulation step.
-            snapshot = torch.cat((state[0], peaks, penalties, last_reward.reshape(1))).cpu().numpy()
+            snapshot = torch.cat((state[0], peaks, penalties, motion, last_reward.reshape(1))).cpu().numpy()
             if not np.isfinite(snapshot).all():
                 pause.value = True
                 diagnostics.content = "🔴 **检测到非数值仿真状态，请重置地图。**"
@@ -265,12 +273,14 @@ def main():
             scan.update(state, terrain, geometry)
             s = snapshot[:STATE]
             values = snapshot[STATE:STATE + len(alerts.until)]
-            costs = snapshot[STATE + len(alerts.until):-1]
+            costs = snapshot[STATE + len(alerts.until):-4]
+            move_bonus, settle_bonus, hold_seconds = snapshot[-4:-1]
             progress = corridor.project(s[:2])[0]
             targets = s[28:34]
             angles = np.rad2deg(targets[1:5] * Q_TARGET_LIMIT)
             info.content = (
                 f"**动作模式：** {mode_name} · **仿真时间：** {t:.1f} s\n\n"
+                f"**行进奖励：** {move_bonus:+.4f} · **静止奖励：** {settle_bonus:+.4f} · **静止确认：** {hold_seconds:.2f}/{config.settle_seconds:.2f} s\n\n"
                 f"**地图种子：** {corridor.seed} · **目标距离：** {np.linalg.norm(s[:2]-corridor.goal):.2f} m\n\n"
                 f"**任务进度：** {progress-corridor.progress_start:.2f} / {corridor.goal_station-corridor.progress_start:.2f} m\n\n"
                 f"**履带目标 / 实际（rad/s）：** {targets[0]*TRACK_SPEED_LIMIT:.1f}, {targets[5]*TRACK_SPEED_LIMIT:.1f} / {s[26]:.1f}, {s[27]:.1f}\n\n"

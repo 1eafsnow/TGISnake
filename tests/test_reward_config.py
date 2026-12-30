@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 
-from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall, ground_contact_cost, posture_costs
+from tgi_snake.reward_config import RewardConfig, obstacle_count, advance_stall, ground_contact_cost, posture_costs, motion_rewards, advance_settle
 from tgi_snake.terrain import Corridor, OpenTerrain
 
 try:
@@ -55,6 +55,44 @@ class RewardConfigTests(unittest.TestCase):
         np.testing.assert_allclose(cost, [0., 1., 0.25, 0.], atol=1e-7)
         self.assertGreater(config.pitch_change, config.smoothness)
 
+    def test_goal_motion_and_continuous_settling(self):
+        config = RewardConfig()
+        zero = np.zeros((8, 3))
+        velocity = zero.copy()
+        velocity[:5, 0] = [0.5, -0.5, 0.0, 1.5, 0.5]
+        velocity[6, 2] = 0.2
+        angular = zero.copy()
+        joint = np.zeros((8, 4))
+        belt = np.zeros((8, 2))
+        belt[7, 0] = 0.2
+        direction = np.tile([1., 0.], (8, 1))
+        distance = np.array([3., 3., 3., 3., 0.1, 0.1, 0.1, 0.1])
+        moving, settling, stopped = motion_rewards(
+            np, velocity, angular, joint, belt, direction, distance, 0.5, config
+        )
+        self.assertGreater(moving[0], 0.9)
+        self.assertLess(moving[1], 0.01)
+        self.assertLess(moving[2], 0.01)
+        self.assertLess(moving[3], 0.05)
+        self.assertGreater(settling[5], 0.99)
+        self.assertLess(settling[4], 0.1)
+        self.assertFalse(stopped[6])
+        self.assertFalse(stopped[7])
+        self.assertEqual(config.settle_limit(0.02), 25)
+        age = np.zeros(3, dtype=int)
+        for _ in range(24):
+            age, success = advance_settle(np, np.array([True, True, False]),
+                                          np.array([True, True, True]), age, config, 0.02)
+            self.assertFalse(success.any())
+        age, success = advance_settle(np, np.array([True, True, False]),
+                                      np.array([True, False, True]), age, config, 0.02)
+        np.testing.assert_array_equal(age, [25, 0, 0])
+        np.testing.assert_array_equal(success, [True, False, False])
+        age, success = advance_settle(np, np.ones(3, dtype=bool),
+                                      np.ones(3, dtype=bool), age, config, 0.02)
+        self.assertFalse(success.any())
+        np.testing.assert_array_equal(age, [25, 1, 1])
+
     @unittest.skipIf(torch is None, "PyTorch unavailable")
     def test_projection_matches_full_centerline(self):
         from tgi_snake.learning import Terrain
@@ -82,7 +120,8 @@ class RewardConfigTests(unittest.TestCase):
         force = torch.zeros(2, CONTACT, 3)
         force[1, geometry.nontrack_indices[0], 2] = 100.0
         force.requires_grad_()
-        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3))
+        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3),
+                        settle_age=torch.zeros(len(state), dtype=torch.long))
         self.assertEqual(float(result.collision_cost[0]), 0.0)
         self.assertGreater(float(result.collision_cost[1]), 0.0)
         self.assertTrue(torch.isfinite(result.value).all())
@@ -105,8 +144,22 @@ class RewardConfigTests(unittest.TestCase):
         nxt[2, :2] = 10
         action = torch.zeros(3, 6)
         force = torch.zeros(3, CONTACT, 3)
-        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3))
+        result = reward(state, nxt, action, terrain, geometry, force, ground_force=torch.zeros(len(state), 3),
+                        settle_age=torch.full((len(state),), RewardConfig().settle_limit(0.02)-1, dtype=torch.long))
         self.assertEqual(result.success.tolist(), [True, False, False])
+        early = reward(state, nxt, action, terrain, geometry, force,
+                       ground_force=torch.zeros(len(state), 3),
+                       settle_age=torch.zeros(len(state), dtype=torch.long))
+        self.assertFalse(bool(early.done[0]))
+        self.assertGreater(float(early.settle_score[0]), 0.9)
+        self.assertEqual(float(early.move_score[0]), 0.0)
+        nxt[0, 12] = 0.8
+        fast = reward(state, nxt, action, terrain, geometry, force,
+                      ground_force=torch.zeros(len(state), 3),
+                      settle_age=torch.full((len(state),), 24, dtype=torch.long))
+        self.assertFalse(bool(fast.done[0]))
+        self.assertEqual(int(fast.settle_age[0]), 0)
+        self.assertLess(float(fast.settle_score[0]), float(early.settle_score[0]))
         self.assertEqual(result.outside.tolist(), [False, False, True])
         self.assertGreater(float(result.value[0]), float(result.value[1]))
         self.assertTrue(torch.isfinite(result.value).all())
@@ -126,7 +179,8 @@ class RewardConfigTests(unittest.TestCase):
         nxt[3, :2] = terrain.goal
         ground = torch.tensor([[0., 0., 0.], [0., 0., 0.], [10., 5., 0.], [0., 0., 5.]])
         result = reward(state, nxt, torch.zeros(4, 6), terrain, geometry,
-                        torch.zeros(4, CONTACT, 3), ground_force=ground)
+                        torch.zeros(4, CONTACT, 3), ground_force=ground,
+                        settle_age=torch.full((len(state),), RewardConfig().settle_limit(0.02)-1, dtype=torch.long))
         self.assertEqual(result.base_fall.tolist(), [False, False, True, False])
         self.assertEqual(result.track_fall.tolist(), [False, False, True, True])
         self.assertEqual(result.done.tolist(), [False, False, False, True])
@@ -151,7 +205,8 @@ class RewardConfigTests(unittest.TestCase):
         action[0, 1] = 0.5
         action[1, 2] = 0.5
         result = reward(s, nxt, action, terrain, geometry,
-                        torch.zeros(3, CONTACT, 3), ground_force=torch.zeros(3, 3))
+                        torch.zeros(3, CONTACT, 3), ground_force=torch.zeros(3, 3),
+                        settle_age=torch.zeros(3, dtype=torch.long))
         self.assertGreater(float(result.pitch_change_cost[0]), 0)
         self.assertEqual(float(result.pitch_change_cost[1]), 0)
         self.assertGreater(float(result.pitch_neutral_cost[0]), 0)

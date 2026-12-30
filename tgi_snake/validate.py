@@ -121,7 +121,7 @@ def main():
             setattr(args, name, train_cfg.get(name, default))
     if args.stall_seconds is None:
         args.stall_seconds = float(saved_rewards.get("stall_seconds", RewardConfig().stall_seconds)
-                                   if checkpoint.get("reward_version") == REWARD_VERSION
+                                   if checkpoint.get("reward_version") in (REWARD_VERSION, "open_goal_ground_contact_posture_v6")
                                    else RewardConfig().stall_seconds)
     if args.stall_distance is None:
         args.stall_distance = float(saved_rewards.get("stall_distance", 0.10))
@@ -160,6 +160,7 @@ def main():
                 s = sim.state()
                 stall_ref, _ = terrain.project(s[:, :2])
                 stall_age = torch.zeros(1, dtype=torch.long, device=args.device)
+                settle_age = torch.zeros_like(stall_age)
                 progress = max_progress = float(stall_ref[0])
                 total = corridor.goal_station - corridor.progress_start
                 result = "timeout"
@@ -197,9 +198,11 @@ def main():
                         if not (torch.isfinite(nxt).all() & torch.isfinite(force).all() & torch.isfinite(sim.ground_force).all()):
                             result = "nonfinite"
                             break
-                        outcome = reward(s, nxt, a, terrain, geometry, force, config, ground_force=sim.ground_force)
+                        outcome = reward(s, nxt, a, terrain, geometry, force, config, ground_force=sim.ground_force,
+                                         settle_age=settle_age)
+                        settle_age = outcome.settle_age
                         stall_ref, stall_age, stuck = advance_stall(
-                            torch, outcome.progress, stall_ref, stall_age, outcome.done, config, DT
+                            torch, outcome.progress, stall_ref, stall_age, outcome.done | (settle_age > 0), config, DT
                         )
                         s = nxt
                         # Transfer the progress and terminal diagnostics once.

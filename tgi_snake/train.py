@@ -26,23 +26,24 @@ class Replay:
         self.remaining = torch.empty(size, device=device)
         self.stall_reference = torch.empty(size, device=device)
         self.stall_age = torch.empty(size, dtype=torch.long, device=device)
+        self.settle_age = torch.empty_like(self.stall_age)
         self.size = size
         self.history = MapHistory(size, max_maps, seed)
 
-    def push(self, s, a, n, f, ground_force, remaining, ref, age, indices, round_index, terrain):
+    def push(self, s, a, n, f, ground_force, remaining, ref, age, settle_age, indices, round_index, terrain):
         count = len(indices)
         if not count:
             return
         idx = (torch.arange(count, device=s.device) + self.history.total) % self.size
         for dst, src in ((self.s, s), (self.a, a), (self.n, n), (self.f, f),
-                         (self.ground_force, ground_force), (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age)):
+                         (self.ground_force, ground_force), (self.remaining, remaining), (self.stall_reference, ref), (self.stall_age, age), (self.settle_age, settle_age)):
             dst[idx] = src.index_select(0, indices)
         self.history.append(round_index, count, terrain)
 
     def sample(self, batch):
         span = self.history.choose()
         i = torch.randint(span.start, span.stop, (batch,), device=self.s.device) % self.size
-        return self.s[i], self.a[i], self.n[i], self.f[i], self.ground_force[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i]
+        return self.s[i], self.a[i], self.n[i], self.f[i], self.ground_force[i], self.remaining[i], span.terrain, self.stall_reference[i], self.stall_age[i], self.settle_age[i]
 
 
 def optimize(loss,opt,params):
@@ -154,15 +155,17 @@ def main():
     active_indices = None
     stall_ref = None
     stall_age = None
+    settle_age = None
 
     def new_round():
-        nonlocal sim, terrain, s, active, map_seed, active_indices, stall_ref, stall_age
+        nonlocal sim, terrain, s, active, map_seed, active_indices, stall_ref, stall_age, settle_age
         if sim is not None and args.fixed_map:
             s = sim.reset()
             active = torch.ones(args.num_envs, dtype=torch.bool, device=dev)
             active_indices = torch.arange(args.num_envs, device=dev)
             stall_ref, _ = terrain.project(s[:, :2])
             stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
+            settle_age = torch.zeros_like(stall_age)
             return
         if sim is not None:
             # Newton's compiled MJCF contains static walls. Rebuild only at
@@ -178,12 +181,13 @@ def main():
         active_indices = torch.arange(args.num_envs, device=dev)
         stall_ref, _ = terrain.project(s[:, :2])
         stall_age = torch.zeros(args.num_envs, dtype=torch.long, device=dev)
+        settle_age = torch.zeros_like(stall_age)
 
     new_round()
 
     @torch.no_grad()
     def collect(steps, random=False):
-        nonlocal s, active, round_index, active_indices, stall_ref, stall_age
+        nonlocal s, active, round_index, active_indices, stall_ref, stall_age, settle_age
         for _ in range(steps):
             remaining = (1 - sim.steps.float() / args.episode_steps).clamp(0, 1)
             if random:
@@ -195,9 +199,10 @@ def main():
                      0.18*torch.randn((args.num_envs, 6), device=dev)).clamp(-1, 1)
             a = torch.where(active[:, None], a, 0.0)
             nxt, f = sim.step(a)
-            result = reward(s, nxt, a, terrain, geom, f, config, ground_force=sim.ground_force)
+            result = reward(s, nxt, a, terrain, geom, f, config, ground_force=sim.ground_force,
+                            settle_age=settle_age)
             next_ref, next_age, stuck = advance_stall(
-                torch, result.progress, stall_ref, stall_age, result.done, config, DT
+                torch, result.progress, stall_ref, stall_age, result.done | (result.settle_age > 0), config, DT
             )
             terminal = result.done | stuck
             rewards = result.value - config.stall_penalty * stuck.float()
@@ -206,10 +211,11 @@ def main():
                     & torch.isfinite(f.index_select(0, active_indices)).all()
                     & torch.isfinite(sim.ground_force.index_select(0, active_indices)).all()):
                 raise FloatingPointError("Non-finite Newton state")
-            replay.push(s, a, nxt, f, sim.ground_force, remaining, stall_ref, stall_age, active_indices, round_index, terrain)
+            replay.push(s, a, nxt, f, sim.ground_force, remaining, stall_ref, stall_age, settle_age, active_indices, round_index, terrain)
             stats.record_step(rewards, active, terminal, done, result.success, sim.steps,
                               result=result, stuck=stuck, goal_station=terrain.goal_station, progress_start=terrain.progress_start)
             stall_ref, stall_age = next_ref, next_age
+            settle_age = result.settle_age
             active = active & ~done
             active_indices = active.nonzero(as_tuple=True)[0]
             if len(active_indices) == 0:
@@ -241,7 +247,7 @@ def main():
     for it in range(start,args.iterations):
         collect(args.collect_steps,it<args.model_only)
         for _ in range(2):
-            x, a, y, f, ground_force, remaining, model_terrain, _, _ = replay.sample(args.batch)
+            x, a, y, f, ground_force, remaining, model_terrain, _, _, _ = replay.sample(args.batch)
             pred, force, ground_prediction = wm(x, a, model_terrain, geom, remaining=remaining)
             state_loss = (pred - y).square().mean()
             force_loss = ((force - f) / 50).square().mean()
@@ -250,7 +256,7 @@ def main():
             optimize(loss, ow, wm.parameters())
             stats.record_world(loss, state_loss, force_loss, ground_loss)
         if it >= args.model_only:
-            x, _, _, _, _, remaining, imag_terrain, imag_ref, imag_age = replay.sample(args.batch)
+            x, _, _, _, _, remaining, imag_terrain, imag_ref, imag_age, imag_settle_age = replay.sample(args.batch)
             wm.requires_grad_(False)
             critic.requires_grad_(False)
             alive = torch.ones(len(x),device=dev)
@@ -260,10 +266,11 @@ def main():
                 a = actor(ob)
                 y, predicted_force, predicted_ground = wm(x, a, imag_terrain, geom, observation=ob)
                 result = reward(x, y, a, imag_terrain, geom, predicted_force, config,
-                                ground_force=predicted_ground)
+                                ground_force=predicted_ground, settle_age=imag_settle_age)
                 imag_ref, imag_age, stuck = advance_stall(
-                    torch, result.progress, imag_ref, imag_age, result.done, config, DT
+                    torch, result.progress, imag_ref, imag_age, result.done | (result.settle_age > 0), config, DT
                 )
+                imag_settle_age = result.settle_age
                 r = result.value - config.stall_penalty * stuck.float()
                 done = result.done | stuck | (remaining <= 1 / args.episode_steps + 1e-7)
                 remaining = (remaining - 1 / args.episode_steps).clamp_min(0)
