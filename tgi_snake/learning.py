@@ -10,7 +10,8 @@ from .control import (
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, TRACK_KP, TRACK_TORQUE_LIMIT, filter_action,
 )
 from .reward_config import (RewardConfig, advance_contact, goal_scores, impact_cost,
-                            joint_limit_cost, pitch_terrain_weight, pitch_regularization)
+                            joint_limit_cost, pitch_terrain_weight, pitch_regularization,
+                            steering_weight, steering_regularization, track_roll_cost)
 from .floor_contact import GROUND_GROUPS, SHELL_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
@@ -128,6 +129,9 @@ class Geometry(nn.Module):
         self.register_buffer("pitch_joint_indices", torch.tensor(
             [JOINTS.index("front_joint1"), JOINTS.index("back_joint1")], dtype=torch.long
         ))
+        self.register_buffer("steering_joint_indices", torch.tensor(
+            [JOINTS.index("front_joint2"), JOINTS.index("back_joint2")], dtype=torch.long
+        ))
         # Horizontal footprint/look-ahead probes for both tracks, including
         # a little beyond each end so climbing can begin before contact.
         reg("posture_probe", [[x, y] for x in np.linspace(-1.2, 1.2, 17) for y in (-0.20, -0.10, 0.0, 0.10, 0.20)])
@@ -181,6 +185,17 @@ class Geometry(nn.Module):
         if return_body_positions:
             return points, body_r, geom_r, body_p
         return points, body_r, geom_r
+
+    def track_roll_rates(self, q, dq, base_local_w):
+        # Propagate angular velocity through the four hinge joints. Each
+        # vector is expressed in its own body frame, not the base frame.
+        angular = [base_local_w]
+        for i, parent in enumerate(self.parents):
+            axis = self.joint_axis[i]
+            relative_rotation = self.body_rot[i] @ exp(q[:, i:i+1] * axis)
+            angular.append(mv(relative_rotation.transpose(-1, -2), angular[parent])
+                           + dq[:, i:i+1] * axis)
+        return torch.stack((angular[2][:, 0], angular[4][:, 0]), -1)
 
     def positions(self, s):
         return self.kinematics(s)[0]
@@ -351,9 +366,9 @@ class WorldModel(nn.Module):
         return nxt, force, ground_force
 
 
-def pitch_posture_cost(s, nxt, terrain, geometry, config):
-    # Probe the horizontal base-aligned footprint, independent of pitch
-    # articulation. Detach the terrain gate so the policy cannot exploit it.
+def posture_context(s, terrain, geometry):
+    # Both regularizers share the same base-aligned terrain sample. Gates
+    # depend on the pre-action state, and cannot be optimized through directly.
     with torch.no_grad():
         r = s[:, 3:12].reshape(-1, 3, 3)
         front = F.normalize(-r[:, :2, 0], dim=-1)
@@ -362,10 +377,33 @@ def pitch_posture_cost(s, nxt, terrain, geometry, config):
         xy = s[:, None, :2] + probe[None, :, :1] * front[:, None] + probe[None, :, 1:] * lateral[:, None]
         height = terrain.query(xy)
         variation = height.amax(-1) - height.amin(-1)
-        weight = pitch_terrain_weight(torch, variation, config)
+    return front, variation
+
+
+def pitch_posture_cost(s, nxt, terrain, geometry, config, context=None):
+    _, variation = posture_context(s, terrain, geometry) if context is None else context
+    weight = pitch_terrain_weight(torch, variation, config)
     pitch = nxt[:, 18:22].index_select(1, geometry.pitch_joint_indices)
     velocity = nxt[:, 22:26].index_select(1, geometry.pitch_joint_indices)
     return pitch_regularization(pitch, velocity, weight, config)
+
+
+def steering_posture_cost(s, nxt, terrain, geometry, config, context=None):
+    front, variation = posture_context(s, terrain, geometry) if context is None else context
+    with torch.no_grad():
+        xy = s[:, :2]
+        goal_delta = terrain.goal - xy
+        distance = goal_delta.norm(dim=-1)
+        target_delta = terrain.lookahead(xy) - xy
+        target = F.normalize(target_delta, dim=-1, eps=1e-6)
+        target_error = (front * target).sum(-1).clamp(-1.0, 1.0).acos()
+        heading_error = (front * terrain.goal_direction).sum(-1).clamp(-1.0, 1.0).acos()
+        # Near the goal, allow steering for the required final heading.
+        near = torch.sigmoid((config.goal_radius - distance) / 0.06)
+        weight = torch.lerp(steering_weight(torch, target_error, variation, config),
+                            steering_weight(torch, heading_error, variation, config), near)
+    steering = nxt[:, 18:22].index_select(1, geometry.steering_joint_indices)
+    return steering_regularization(steering, weight)
 
 
 class RewardResult(NamedTuple):
@@ -394,6 +432,8 @@ class RewardResult(NamedTuple):
     speed_mps: torch.Tensor
     inside_goal: torch.Tensor
     pitch_posture: torch.Tensor
+    track_roll_cost: torch.Tensor
+    steering_posture: torch.Tensor
 
 
 def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
@@ -450,16 +490,21 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
     lateral_cost = local_v[:, 1].square()
     roll_cost = local_w[:, 0].square()
     joint_velocity_cost = dq.square().sum(-1)
-    pitch_cost = pitch_posture_cost(s, nxt, terrain, geometry, config)
+    posture = posture_context(s, terrain, geometry)
+    pitch_cost = pitch_posture_cost(s, nxt, terrain, geometry, config, posture)
+    steering_cost = steering_posture_cost(s, nxt, terrain, geometry, config, posture)
+    track_roll = track_roll_cost(geometry.track_roll_rates(q, dq, local_w))
     value = DT * (
         config.goal_position * pos + config.goal_heading * heading
         + config.move * move + config.stand * stand + config.face * face_score
         - config.lateral_velocity * lateral_cost - config.roll_velocity * roll_cost
         - config.action_rate * action_rate - config.power * power
         - config.joint_velocity * joint_velocity_cost - config.impact * impact
-        - config.joint_limit * joint_limit - config.pitch_posture * pitch_cost - config.unsafe * unsafe.float()
+        - config.joint_limit * joint_limit - config.pitch_posture * pitch_cost
+        - config.track_roll_velocity * track_roll - config.steering_posture * steering_cost
+        - config.unsafe * unsafe.float()
     )
     return RewardResult(value, unsafe | deadline, success, progress, base_fall, track_fall,
                         outside, unsafe, contact_timeout, contact_age, pos, heading, move,
                         stand, face_score, lateral_cost, roll_cost, action_rate, power,
-                        joint_velocity_cost, impact, joint_limit, speed, inside_goal, pitch_cost)
+                        joint_velocity_cost, impact, joint_limit, speed, inside_goal, pitch_cost, track_roll, steering_cost)

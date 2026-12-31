@@ -87,7 +87,7 @@ class TrainingStatsTests(unittest.TestCase):
                 move_score=torch.full_like(zero, 0.5), stand_score=done.float(),
                 speed_mps=zero, inside_goal=done, roll_cost=zero, lateral_cost=zero,
                 action_rate=zero, power=zero, joint_velocity_cost=zero, impact=zero,
-                joint_limit=zero, pitch_posture=zero,
+                joint_limit=zero, pitch_posture=zero, track_roll_cost=zero, steering_posture=zero,
             )
             stats.record_step(zero, active, done, done, success, torch.ones(2),
                               result=outcome, goal_station=3, progress_start=0)

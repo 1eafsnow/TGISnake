@@ -79,9 +79,9 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 --arena_size、--goal_min_distance、--goal_max_distance 可调整开放地形和目标距离。保留旧模式 --terrain_mode obstacles（曲折通道+障碍）和 --terrain_mode corridor（曲折通道无障碍）。
 验证默认继承 checkpoint 中保存的地图参数（可通过 --arena_size 24 --goal_min_distance 3 --goal_max_distance 10 --obstacles 20 覆盖）。目标距离奖励与成功判定仍使用真实距离；Actor 的目标局部坐标保留 5 m 范数限幅，远处仍保留方向。开放地形还为每张地图独立生成目标最终朝向，追加朝向和触地计时观测，因此 v7 及更早 checkpoint 不兼容，必须重新训练。
 
-### 奖励与终止（ame2_goal_flat_pitch_v11）
+### 奖励与终止（ame2_goal_track_roll_steering_v12）
 
-以用户提供的 AME2 风格目标奖励为基础，增加地形自适应俯仰姿态与角速度惩罚。所有权重乘以控制周期 DT=0.02 s；目标距离和指定最终朝向奖励分别只在回合最后 4 s、2 s 生效。0.5 m 目标半径内不立即结束，截止时在目标区内且没有危险状态即成功。没有原先的每步进度奖励、独立成功奖励、低重心、履带打滑、非履带碰撞专项及 20 秒停滞终止。
+以用户提供的 AME2 风格目标奖励为基础，增加地形自适应俯仰姿态与角速度惩罚、履带局部横滚角速度及自适应转向角度惩罚。所有权重乘以控制周期 DT=0.02 s；目标距离和指定最终朝向奖励分别只在回合最后 4 s、2 s 生效。0.5 m 目标半径内不立即结束，截止时在目标区内且没有危险状态即成功。没有原先的每步进度奖励、独立成功奖励、低重心、履带打滑、非履带碰撞专项及 20 秒停滞终止。
 
 | 项目 | 权重 | 说明 |
 |---|---:|---|
@@ -92,6 +92,8 @@ python scripts/train.py --device cuda:0 --num_envs 32 --terrain_mode open --obst
 | 面向目标 | +2 | 目标外鼓励机身前方向目标 |
 | 横向速度平方 | -0.5 | base 局部 Y 轴线速度 |
 | 横滚角速度平方 | -0.1 | base 局部 X 轴角速度，降低翻滚 |
+| 履带横滚角速度平方和 | -0.1 | 前后履带各自局部 X 轴角速度平方和；用 base 角速度与关节实际角度、角速度通过运动学推导 |
+| 自适应转向角度 | -1.0 | front_joint2、back_joint2 的实际角度除以 π/2 后平方均值；朝向误差 10–60° 或局部高差 2.5–12 cm 时从100%平滑降至15% |
 | 滤波动作变化平方和 | -0.1 | 全部六电机 |
 | 机械功率 | -0.002 | 六电机估算的绝对力矩×角速度之和 |
 | 四关节角速度平方和 | -0.002 | 关节稳定 |
@@ -246,3 +248,11 @@ Newton https://github.com/newton-physics/newton ，MuJoCo Warp https://github.co
 python scripts/train.py --device cuda:0 --num_envs 32 --iterations 30000 --log_dir logs/posture_v10
 python scripts/validate.py --device cuda:0 --checkpoint logs/posture_v10/latest.pt --episodes 20 --port 8080
 ```
+
+
+### v12 新增稳定性奖励参数
+
+- `--track_roll_velocity 0.1`：前后履带各自局部纵轴角速度的平方和，保留 base 原有横滚惩罚。通过刚体运动学根据实际状态计算，不把履带电机转速当作横滚速度，不增加状态维数。
+- `--steering_posture 1.0`：自适应转向中立姿态惩罚。平坦且朝向误差不超过 10° 时全权重，误差 10–60° 或附近地形高差 2.5–12 cm 时线性减弱，最大转弯/障碍需求时保留 15%。开放地图使用目标方向，通道使用前方 1.5 m 路径参考点，目标附近平滑切换为目标最终朝向。门控依据动作前状态并停止梯度；不限制转向动作本身。附近高差与俯仰奖励复用同一批采样。
+- 两项均使用 DT 缩放，设权重为 0 可禁用。v11 checkpoint 可直接续训新 reward；验证或预览旧 checkpoint 时两项默认关闭，以保留原奖励。新 checkpoint 保存两项配置。
+- 回合日志的 `track_roll_cost`、`steering_cost` 是未乘权重或 DT 的平均代价值。预览网页显示乘权重及 DT 后的峰值惩罚。

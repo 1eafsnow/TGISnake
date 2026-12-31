@@ -13,7 +13,7 @@ from .learning import Actor, Geometry, Terrain, observe, reward, require_learnin
 from .sim import DT, SnakeSim
 from .terrain import (DEFAULT_OBSTACLES, DEFAULT_ARENA_SIZE, DEFAULT_GOAL_MIN_DISTANCE,
                       DEFAULT_GOAL_MAX_DISTANCE, add_terrain_arguments, terrain_from_args, episode_seed)
-from .reward_config import REWARD_VERSION, RewardConfig, obstacle_count
+from .reward_config import REWARD_VERSION, RewardConfig, obstacle_count, saved_reward_config
 from .timing import DEFAULT_PHYSICS_HZ, physics_substeps
 
 
@@ -107,9 +107,7 @@ def main():
         physics_substeps(args.physics_hz)
     except ValueError as error:
         p.error(str(error))
-    saved_rewards = dict(checkpoint.get("reward_config", {}))
-    # Older checkpoints have only the angle cost; preserve their reward at evaluation.
-    saved_rewards.setdefault("pitch_velocity_ratio", 0.0)
+    saved_rewards = saved_reward_config(checkpoint)
     if args.terrain_mode is None:
         args.terrain_mode = train_cfg.get("terrain_mode", "open")
     if args.obstacles is None:

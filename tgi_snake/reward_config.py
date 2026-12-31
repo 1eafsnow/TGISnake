@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 import math
 from .control import Q_TARGET_LIMIT, JOINT_SPEED_LIMIT
 
-REWARD_VERSION = "ame2_goal_flat_pitch_v11"
+REWARD_VERSION = "ame2_goal_track_roll_steering_v12"
 
 
 @dataclass(frozen=True)
@@ -16,6 +16,11 @@ class RewardConfig:
     face: float = 2.0
     lateral_velocity: float = 0.5
     roll_velocity: float = 0.1
+    track_roll_velocity: float = 0.1
+    steering_posture: float = 1.0
+    steering_turn_floor: float = 0.15
+    steering_straight_deg: float = 10.0
+    steering_turn_deg: float = 60.0
     action_rate: float = 0.1
     power: float = 0.002
     joint_velocity: float = 0.002
@@ -94,3 +99,30 @@ def pitch_regularization(angles, velocities, weight, config):
     pose = ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
     motion = ((velocities / JOINT_SPEED_LIMIT) ** 2).mean(-1)
     return weight * (pose + config.pitch_velocity_ratio * motion)
+
+
+def saved_reward_config(checkpoint):
+    """Evaluate old checkpoints with their original objective."""
+    saved = dict(checkpoint.get("reward_config", {}))
+    saved.setdefault("pitch_velocity_ratio", 0.0)
+    saved.setdefault("track_roll_velocity", 0.0)
+    saved.setdefault("steering_posture", 0.0)
+    return saved
+
+
+def steering_weight(xp, heading_error, variation, config):
+    """Relax centering when a turn or obstacle negotiation is needed."""
+    turn = xp.clip((heading_error - math.radians(config.steering_straight_deg))
+                   / math.radians(config.steering_turn_deg - config.steering_straight_deg), 0.0, 1.0)
+    rough = xp.clip((variation - config.pitch_flat_height)
+                    / (config.pitch_rough_height - config.pitch_flat_height), 0.0, 1.0)
+    return 1.0 - (1.0 - config.steering_turn_floor) * xp.maximum(turn, rough)
+
+
+def steering_regularization(angles, weight):
+    return weight * ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
+
+
+def track_roll_cost(local_roll_rates):
+    """Sum the squared longitudinal angular velocities of both track bodies."""
+    return (local_roll_rates ** 2).sum(-1)

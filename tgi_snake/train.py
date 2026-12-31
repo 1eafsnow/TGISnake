@@ -143,6 +143,8 @@ def main():
     p.add_argument("--pitch_posture", type=float, default=RewardConfig().pitch_posture)
     p.add_argument("--pitch_velocity_ratio", type=float, default=RewardConfig().pitch_velocity_ratio,
                    help="Pitch velocity cost relative to pitch posture weight")
+    p.add_argument("--track_roll_velocity", type=float, default=RewardConfig().track_roll_velocity)
+    p.add_argument("--steering_posture", type=float, default=RewardConfig().steering_posture)
     p.add_argument("--buffer",type=int,default=200000)
     p.add_argument("--max_replay_maps",type=int,default=64)
     p.add_argument("--fixed_map",action="store_true",help="Use one fixed map for comparison")
@@ -180,8 +182,12 @@ def main():
         p.error("wm_window must not exceed episode_steps")
     if not math.isfinite(args.pitch_velocity_ratio) or args.pitch_velocity_ratio < 0:
         p.error("Pitch velocity ratio must be finite and nonnegative")
+    for name in ("track_roll_velocity", "steering_posture"):
+        if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
+            p.error(f"{name} must be finite and nonnegative")
     config = RewardConfig(fall_seconds=args.fall_seconds, pitch_posture=args.pitch_posture,
-                          pitch_velocity_ratio=args.pitch_velocity_ratio)
+                          pitch_velocity_ratio=args.pitch_velocity_ratio,
+                          track_roll_velocity=args.track_roll_velocity, steering_posture=args.steering_posture)
     fall_limit = config.fall_limit(DT)
     if args.fast_matmul:
         torch.set_float32_matmul_precision("high")

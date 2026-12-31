@@ -119,7 +119,7 @@ class RewardConfigTests(unittest.TestCase):
         self.assertEqual(result.contact_age.tolist(), [0, 0, 0, 499, 500, 0, 0, 0])
         self.assertEqual(result.contact_timeout.tolist(), [False, False, False, False, True, False, False, False])
         self.assertAlmostEqual(float(result.roll_cost[6]), 4.0)
-        self.assertAlmostEqual(float(result.value[5] - result.value[6]), 0.02 * 0.1 * 4, places=5)
+        self.assertAlmostEqual(float(result.value[5] - result.value[6]), 0.02 * (0.1 * 4 + 0.1 * float(result.track_roll_cost[6])), places=5)
         self.assertTrue(torch.isfinite(result.value).all())
 
     @unittest.skipIf(torch is None, "PyTorch unavailable")
@@ -191,6 +191,65 @@ class PitchRegularizationTests(unittest.TestCase):
         velocities = np.array([[0., 0.], [5., -5.]])
         costs = cfg.pitch_posture * pitch_regularization(angles, velocities, np.ones(2), cfg)
         np.testing.assert_allclose(costs, [0., .3])
+
+
+class SteeringRegularizationTests(unittest.TestCase):
+    def test_adaptive_steering_weight(self):
+        from tgi_snake.reward_config import steering_weight, steering_regularization
+        cfg = RewardConfig()
+        error = np.deg2rad([0, 10, 35, 60, 180, 0, 0])
+        variation = np.array([0., 0., 0., 0., 0., .12, .025])
+        weights = steering_weight(np, error, variation, cfg)
+        np.testing.assert_allclose(weights, [1., 1., .575, .15, .15, .15, 1.])
+        angle = np.tile([np.pi / 2, -np.pi / 2], (len(weights), 1))
+        np.testing.assert_allclose(steering_regularization(angle, weights), weights)
+        np.testing.assert_allclose(steering_regularization(np.zeros_like(angle), weights), 0.)
+
+    def test_track_roll_cost_and_checkpoint_defaults(self):
+        from tgi_snake.reward_config import track_roll_cost, saved_reward_config
+        np.testing.assert_allclose(track_roll_cost(np.array([[0., 0.], [2., -2.], [1., 0.]])),
+                                   [0., 8., 1.])
+        old = saved_reward_config({"reward_config": {"pitch_posture": 2.0, "pitch_velocity_ratio": .15}})
+        self.assertEqual(old["track_roll_velocity"], 0.)
+        self.assertEqual(old["steering_posture"], 0.)
+        self.assertEqual(old["pitch_velocity_ratio"], .15)
+        cfg = RewardConfig()
+        self.assertEqual(saved_reward_config({"reward_config": cfg.spec()}), cfg.spec())
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_articulated_local_axis_and_steering_gradient(self):
+        from tgi_snake.learning import Geometry, Terrain, STATE, steering_posture_cost, mv, exp
+        from tgi_snake.reward_config import track_roll_cost
+        geometry = Geometry()
+        terrain = Terrain(OpenTerrain(7, 0))
+        q = torch.tensor([[.3, .5, -.4, -.7], [0., 0., 0., 0.]], requires_grad=True)
+        dq = torch.tensor([[.5, -.3, .7, .2], [0., 0., 0., 0.]], requires_grad=True)
+        w = torch.tensor([[.9, .1, -.7], [0., 0., 0.]], requires_grad=True)
+        actual = geometry.track_roll_rates(q, dq, w)
+        rotations = [torch.eye(3).expand(2, 3, 3)]
+        angular = [w]
+        for i, parent in enumerate(geometry.parents):
+            before = rotations[parent] @ geometry.body_rot[i]
+            axis = geometry.joint_axis[i]
+            rotations.append(before @ exp(q[:, i:i+1] * axis))
+            angular.append(angular[parent] + mv(before, axis) * dq[:, i:i+1])
+        expected = torch.stack([(angular[i] * rotations[i][:, :, 0]).sum(-1)
+                                for i in (2, 4)], -1)
+        torch.testing.assert_close(actual, expected)
+        s = torch.zeros(2, STATE)
+        s[:, 3:12] = torch.eye(3).flatten()
+        nxt = s.clone()
+        nxt[:, 18:22] = q
+        cost = steering_posture_cost(s, nxt, terrain, geometry, RewardConfig())
+        self.assertGreater(float(cost[0]), 0.)
+        self.assertEqual(float(cost[1]), 0.)
+        cost.sum().backward(retain_graph=True)
+        self.assertEqual(float(q.grad[:, [0, 2]].abs().sum()), 0.)
+        self.assertGreater(float(q.grad[:, [1, 3]].abs().sum()), 0.)
+        track_roll_cost(actual).sum().backward()
+        self.assertTrue(torch.isfinite(q.grad).all())
+        self.assertTrue(torch.isfinite(dq.grad).all())
+        self.assertTrue(torch.isfinite(w.grad).all())
 
 
 if __name__ == "__main__":

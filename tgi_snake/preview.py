@@ -11,7 +11,7 @@ from .timing import DT, DEFAULT_PHYSICS_HZ, physics_substeps
 from .control import TRACK_SPEED_LIMIT, CONTROL_VERSION, Q_TARGET_LIMIT
 from .floor_contact import SHELL_GROUPS
 from .preview_actions import SmoothRandomAction, PreviewAlerts
-from .reward_config import RewardConfig
+from .reward_config import RewardConfig, saved_reward_config
 from .scan_view import ScanCloud
 from .web_viewer import add_goal_marker
 from .scan_config import require_observation_version
@@ -47,9 +47,7 @@ def main():
     args = p.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True) if args.checkpoint else None
     train_cfg = checkpoint.get("args", {}) if checkpoint else {}
-    saved_rewards = dict(checkpoint.get("reward_config", {})) if checkpoint else {}
-    if checkpoint is not None:
-        saved_rewards.setdefault("pitch_velocity_ratio", 0.0)
+    saved_rewards = saved_reward_config(checkpoint) if checkpoint is not None else {}
     if args.episode_seconds is None:
         args.episode_seconds = float(train_cfg.get("episode_steps", 3000)) * DT
     if args.fall_seconds is None:
@@ -181,7 +179,7 @@ def main():
     # Ground groups, shell net forces, roll, impact, contact timeout, outside.
     peaks = torch.zeros(3 + len(shells) + 4, device=args.device)
     # Weighted AME2 penalties.
-    penalties = torch.zeros(8, device=args.device)
+    penalties = torch.zeros(10, device=args.device)
     last_reward = torch.zeros(1, device=args.device)
     motion = torch.zeros(5, device=args.device)
     state = sim.state()
@@ -259,6 +257,8 @@ def main():
                     config.impact * outcome.impact[0],
                     config.joint_limit * outcome.joint_limit[0],
                     config.pitch_posture * outcome.pitch_posture[0],
+                    config.track_roll_velocity * outcome.track_roll_cost[0],
+                    config.steering_posture * outcome.steering_posture[0],
                 ))
                 # Reset at the exact control step even without connected browsers.
                 # The one scalar read is needed to stop simulation on timeout.
@@ -322,7 +322,7 @@ def main():
             for flag, label in zip(active[-4:], ["横滚速度过高", "接触冲击过大", "持续触地超时（重置）", "越界（训练会结束）"]):
                 if flag:
                     messages.append("⚠️ **" + label + "**")
-            labels = ["横向速度", "横滚角速度", "动作变化", "机械功率", "关节角速度", "接触冲击", "关节极限", "俯仰姿态"]
+            labels = ["横向速度", "横滚角速度", "动作变化", "机械功率", "关节角速度", "接触冲击", "关节极限", "俯仰姿态", "履带横滚角速度", "自适应转向姿态"]
             diagnostics.content = (
                 ("\n\n".join(messages) if messages else "🟢 未触发明显异常行为") +
                 "\n\n**最新单步奖励：** " + f"{snapshot[-1]:+.4f}" +

@@ -29,6 +29,8 @@ def format_round_report(report):
         f"Reward: step_mean={format_mean(report['step_reward'])} "
         f"| episode_mean={format_mean(report['episode_reward'])}",
         f"Motion: mean_speed_mps={format_mean(report.get('mean_speed_mps'))} "
+        f"| track_roll_cost={format_mean(report.get('track_roll_cost'))} "
+        f"| steering_cost={format_mean(report.get('steering_posture'))} "
         f"| mean_abs_pitch_deg={format_mean(report.get('mean_abs_pitch_deg'))} "
         f"| contact_timeout={report.get('contact_timeouts', 0)} "
         f"| round_seconds={report['round_seconds']:.1f}",
@@ -44,7 +46,7 @@ class TrainingStats:
         self.episode_returns = torch.zeros(num_envs, device=device)
         # Successes, failures, timeouts, return sum, length sum, step reward sum.
         self.outcomes = torch.zeros(6, device=device)
-        self.task = torch.zeros(24, device=device)
+        self.task = torch.zeros(26, device=device)
         self.travel = torch.zeros(num_envs, device=device)
         self.distance_totals = torch.zeros(4, device=device)
         self.max_contact_steps = torch.zeros((), device=device)
@@ -121,6 +123,8 @@ class TrainingStats:
                 torch.where(active, result.impact, 0.0).sum(),
                 torch.where(active, result.joint_limit, 0.0).sum(),
                 torch.where(active, result.pitch_posture, 0.0).sum(),
+                torch.where(active, result.track_roll_cost, 0.0).sum(),
+                torch.where(active, result.steering_posture, 0.0).sum(),
             ))
             self.peak_progress.masked_fill_(completed, 0.0)
             self.base_contact_seen.masked_fill_(completed, False)
@@ -148,7 +152,7 @@ class TrainingStats:
         (base, track, outside, contact_timeouts, unsafe_height, peak, peak_m,
          recovered, contact_steps, pos, heading, face, move, stand, speed,
          goal_steps, roll, lateral, action_rate, power, joint_velocity,
-         impact, joint_limit, pitch_posture) = self.task.tolist()
+         impact, joint_limit, pitch_posture, track_roll, steering) = self.task.tolist()
         travel, final_distance, distance_count, pitch_deg = self.distance_totals.tolist()
         count = int(success + failure + timeout)
         self.total_episodes += count
@@ -186,6 +190,8 @@ class TrainingStats:
             impact=mean_or_none(impact, transitions),
             joint_limit=mean_or_none(joint_limit, transitions),
             pitch_posture=mean_or_none(pitch_posture, transitions),
+            track_roll_cost=mean_or_none(track_roll, transitions),
+            steering_posture=mean_or_none(steering, transitions),
             episodes=count,
             successes=int(success),
             failures=int(failure),
