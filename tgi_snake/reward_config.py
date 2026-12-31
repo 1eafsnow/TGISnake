@@ -3,7 +3,7 @@ from dataclasses import asdict, dataclass
 import math
 from .control import Q_TARGET_LIMIT, JOINT_SPEED_LIMIT
 
-REWARD_VERSION = "ame2_goal_track_roll_steering_v12"
+REWARD_VERSION = "ame2_goal_joint_neutral_v13"
 
 
 @dataclass(frozen=True)
@@ -17,15 +17,16 @@ class RewardConfig:
     lateral_velocity: float = 0.5
     roll_velocity: float = 0.1
     track_roll_velocity: float = 0.1
-    steering_posture: float = 1.0
+    steering_posture: float = 3.0
     steering_turn_floor: float = 0.15
     steering_straight_deg: float = 10.0
     steering_turn_deg: float = 60.0
     action_rate: float = 0.1
     power: float = 0.002
     joint_velocity: float = 0.002
-    pitch_posture: float = 2.0
+    pitch_posture: float = 4.0
     pitch_velocity_ratio: float = 0.15
+    joint_target_ratio: float = 0.5
     pitch_obstacle_floor: float = 0.06
     pitch_flat_height: float = 0.025
     pitch_rough_height: float = 0.12
@@ -94,19 +95,23 @@ def pitch_terrain_weight(xp, variation, config):
     return 1.0 - (1.0 - config.pitch_obstacle_floor) * rough
 
 
-def pitch_regularization(angles, velocities, weight, config):
+def pitch_regularization(angles, velocities, weight, config, target=None):
     """Normalized angle and movement costs for the two pitch joints only."""
     pose = ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
     motion = ((velocities / JOINT_SPEED_LIMIT) ** 2).mean(-1)
+    if target is not None:
+        pose = pose + config.joint_target_ratio * (target ** 2).mean(-1)
     return weight * (pose + config.pitch_velocity_ratio * motion)
 
 
 def saved_reward_config(checkpoint):
     """Evaluate old checkpoints with their original objective."""
     saved = dict(checkpoint.get("reward_config", {}))
+    saved.setdefault("pitch_posture", 2.0)
     saved.setdefault("pitch_velocity_ratio", 0.0)
     saved.setdefault("track_roll_velocity", 0.0)
     saved.setdefault("steering_posture", 0.0)
+    saved.setdefault("joint_target_ratio", 0.0)
     return saved
 
 
@@ -119,8 +124,11 @@ def steering_weight(xp, heading_error, variation, config):
     return 1.0 - (1.0 - config.steering_turn_floor) * xp.maximum(turn, rough)
 
 
-def steering_regularization(angles, weight):
-    return weight * ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
+def steering_regularization(angles, weight, config=None, target=None):
+    pose = ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
+    if target is not None:
+        pose = pose + config.joint_target_ratio * (target ** 2).mean(-1)
+    return weight * pose
 
 
 def track_roll_cost(local_roll_rates):

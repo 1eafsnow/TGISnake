@@ -62,6 +62,9 @@ def status_text(episode, args, seed, elapsed, progress, max_progress, corridor, 
         f"**目标距离：** {np.linalg.norm(state[:2] - corridor.goal):.2f} m · **目标朝向：** {np.rad2deg(corridor.goal_heading):+.1f}°\n\n"
         f"**连续触地：** {contact_seconds:.2f}/{args.fall_seconds:.2f} s\n\n"
         f"**实际履带转速：** {state[26]:.2f}, {state[27]:.2f} rad/s\n\n"
+        f"**关节顺序：** 前俯仰 / 前转向 / 后俯仰 / 后转向\n\n"
+        f"**实际关节角度（°）：** " + ", ".join(f"{x:+.1f}" for x in np.rad2deg(state[18:22])) + "\n\n" +
+        f"**滤波关节目标（°）：** " + ", ".join(f"{x:+.1f}" for x in state[29:33] * 90.0) + "\n\n" +
         f"**成功率：** {stats['successes']}/{stats['completed']} "
         f"({stats['success_rate']:.1%})\n\n"
         f"**本轮碰撞体触地：** 机身/连杆 {'是' if base_contact else '否'} · 履带 {'是' if track_contact else '否'}（短时不终止）\n\n"

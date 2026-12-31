@@ -10,6 +10,36 @@ class ControlTests(unittest.TestCase):
     def test_action_scale(self):
         self.assertEqual(SCALE, (20.0, math.pi / 2, math.pi / 2, math.pi / 2, math.pi / 2, 20.0))
 
+    def test_named_joint_mapping_and_single_channel_commands(self):
+        import xml.etree.ElementTree as ET
+        from tgi_snake.model import JOINTS, SOURCE
+        from tgi_snake.control import Q_TARGET_LIMIT
+        self.assertEqual(JOINTS, ("front_joint1", "front_joint2", "back_joint1", "back_joint2"))
+        tree = ET.parse(SOURCE)
+        bodies = {body.get("name"): body for body in tree.findall(".//body")}
+        for i, name in enumerate(("front_link", "front_track", "back_link", "back_track")):
+            joint = bodies[name].find("joint")
+            self.assertEqual(joint.get("name"), JOINTS[i])
+            np.testing.assert_allclose(np.fromstring(joint.get("range"), sep=" "),
+                                       [-Q_TARGET_LIMIT, Q_TARGET_LIMIT])
+            np.testing.assert_allclose(np.fromstring(joint.get("axis"), sep=" "),
+                                       [0, 0, 1 if i % 2 == 0 else -1])
+        for channel in range(6):
+            for sign in (-1., 1.):
+                action = np.zeros((1, 6))
+                action[0, channel] = sign
+                filtered = filter_action(np, np.zeros_like(action), action)
+                target = filtered * np.asarray(SCALE)
+                expected = np.zeros(6)
+                expected[channel] = sign * .15 * SCALE[channel]
+                np.testing.assert_allclose(target[0], expected)
+                torque, _ = joint_torque(np, target[:, 1:5], np.zeros((1, 4)),
+                                         np.zeros((1, 4)), np.zeros((1, 4)), .001)
+                np.testing.assert_array_equal(np.sign(torque[0]), np.sign(expected[1:5]))
+                _, belt_torque = track_step(np, target[:, [0, 5]], np.zeros((1, 2)),
+                                             np.zeros((1, 2)), .001)
+                np.testing.assert_array_equal(np.sign(belt_torque[0]), np.sign(expected[[0, 5]]))
+
     def test_target_angle_clamp(self):
         target = np.array([math.pi, -math.pi])
         q = np.array([math.pi / 2, -math.pi / 2])

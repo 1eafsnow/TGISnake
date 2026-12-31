@@ -380,15 +380,16 @@ def posture_context(s, terrain, geometry):
     return front, variation
 
 
-def pitch_posture_cost(s, nxt, terrain, geometry, config, context=None):
+def pitch_posture_cost(s, nxt, terrain, geometry, config, context=None, target=None):
     _, variation = posture_context(s, terrain, geometry) if context is None else context
     weight = pitch_terrain_weight(torch, variation, config)
     pitch = nxt[:, 18:22].index_select(1, geometry.pitch_joint_indices)
     velocity = nxt[:, 22:26].index_select(1, geometry.pitch_joint_indices)
-    return pitch_regularization(pitch, velocity, weight, config)
+    target = None if target is None else target.index_select(1, geometry.pitch_joint_indices)
+    return pitch_regularization(pitch, velocity, weight, config, target)
 
 
-def steering_posture_cost(s, nxt, terrain, geometry, config, context=None):
+def steering_posture_cost(s, nxt, terrain, geometry, config, context=None, target=None):
     front, variation = posture_context(s, terrain, geometry) if context is None else context
     with torch.no_grad():
         xy = s[:, :2]
@@ -403,7 +404,8 @@ def steering_posture_cost(s, nxt, terrain, geometry, config, context=None):
         weight = torch.lerp(steering_weight(torch, target_error, variation, config),
                             steering_weight(torch, heading_error, variation, config), near)
     steering = nxt[:, 18:22].index_select(1, geometry.steering_joint_indices)
-    return steering_regularization(steering, weight)
+    target = None if target is None else target.index_select(1, geometry.steering_joint_indices)
+    return steering_regularization(steering, weight, config, target)
 
 
 class RewardResult(NamedTuple):
@@ -491,8 +493,11 @@ def reward(s, nxt, a, terrain, geometry, force, config=RewardConfig(), *,
     roll_cost = local_w[:, 0].square()
     joint_velocity_cost = dq.square().sum(-1)
     posture = posture_context(s, terrain, geometry)
-    pitch_cost = pitch_posture_cost(s, nxt, terrain, geometry, config, posture)
-    steering_cost = steering_posture_cost(s, nxt, terrain, geometry, config, posture)
+    # Penalize the requested normalized angle directly, even before the
+    # filtered controller or learned dynamics can move the physical joint.
+    joint_target = a[:, 1:5].clamp(-1.0, 1.0)
+    pitch_cost = pitch_posture_cost(s, nxt, terrain, geometry, config, posture, joint_target)
+    steering_cost = steering_posture_cost(s, nxt, terrain, geometry, config, posture, joint_target)
     track_roll = track_roll_cost(geometry.track_roll_rates(q, dq, local_w))
     value = DT * (
         config.goal_position * pos + config.goal_heading * heading

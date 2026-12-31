@@ -143,6 +143,8 @@ def main():
     p.add_argument("--pitch_posture", type=float, default=RewardConfig().pitch_posture)
     p.add_argument("--pitch_velocity_ratio", type=float, default=RewardConfig().pitch_velocity_ratio,
                    help="Pitch velocity cost relative to pitch posture weight")
+    p.add_argument("--joint_target_ratio", type=float, default=RewardConfig().joint_target_ratio,
+                   help="Requested joint angle cost relative to the actual angle cost")
     p.add_argument("--track_roll_velocity", type=float, default=RewardConfig().track_roll_velocity)
     p.add_argument("--steering_posture", type=float, default=RewardConfig().steering_posture)
     p.add_argument("--buffer",type=int,default=200000)
@@ -182,11 +184,11 @@ def main():
         p.error("wm_window must not exceed episode_steps")
     if not math.isfinite(args.pitch_velocity_ratio) or args.pitch_velocity_ratio < 0:
         p.error("Pitch velocity ratio must be finite and nonnegative")
-    for name in ("track_roll_velocity", "steering_posture"):
+    for name in ("track_roll_velocity", "steering_posture", "joint_target_ratio"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) < 0:
             p.error(f"{name} must be finite and nonnegative")
     config = RewardConfig(fall_seconds=args.fall_seconds, pitch_posture=args.pitch_posture,
-                          pitch_velocity_ratio=args.pitch_velocity_ratio,
+                          pitch_velocity_ratio=args.pitch_velocity_ratio, joint_target_ratio=args.joint_target_ratio,
                           track_roll_velocity=args.track_roll_velocity, steering_posture=args.steering_posture)
     fall_limit = config.fall_limit(DT)
     if args.fast_matmul:

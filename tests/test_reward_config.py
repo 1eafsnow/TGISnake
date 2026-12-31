@@ -180,9 +180,7 @@ class PitchRegularizationTests(unittest.TestCase):
         angle = np.full((3, 2), np.pi / 4)
         zero = np.zeros_like(angle)
         costs = cfg.pitch_posture * pitch_regularization(angle, zero, weight, cfg)
-        np.testing.assert_allclose(costs, [.5, .5, .03])
-        old_obstacle_cost = .75 * .15 * .25
-        self.assertAlmostEqual(costs[-1], old_obstacle_cost, delta=.003)
+        np.testing.assert_allclose(costs, [1., 1., .06])
 
     def test_motion_cost_and_zero_neutral(self):
         from tgi_snake.reward_config import pitch_regularization
@@ -190,7 +188,7 @@ class PitchRegularizationTests(unittest.TestCase):
         angles = np.zeros((2, 2))
         velocities = np.array([[0., 0.], [5., -5.]])
         costs = cfg.pitch_posture * pitch_regularization(angles, velocities, np.ones(2), cfg)
-        np.testing.assert_allclose(costs, [0., .3])
+        np.testing.assert_allclose(costs, [0., .6])
 
 
 class SteeringRegularizationTests(unittest.TestCase):
@@ -205,6 +203,19 @@ class SteeringRegularizationTests(unittest.TestCase):
         np.testing.assert_allclose(steering_regularization(angle, weights), weights)
         np.testing.assert_allclose(steering_regularization(np.zeros_like(angle), weights), 0.)
 
+    def test_requested_angle_cost_before_gravity_or_motion(self):
+        from tgi_snake.reward_config import pitch_regularization, steering_regularization
+        cfg = RewardConfig()
+        zero = np.zeros((2, 2))
+        raw = np.array([[0., 0.], [1., -1.]])
+        weight = np.ones(2)
+        np.testing.assert_allclose(cfg.pitch_posture * pitch_regularization(zero, zero, weight, cfg, raw),
+                                   [0., 2.])
+        np.testing.assert_allclose(cfg.steering_posture * steering_regularization(zero, weight, cfg, raw),
+                                   [0., 1.5])
+        self.assertEqual(cfg.pitch_posture, 4.)
+        self.assertEqual(cfg.steering_posture, 3.)
+
     def test_track_roll_cost_and_checkpoint_defaults(self):
         from tgi_snake.reward_config import track_roll_cost, saved_reward_config
         np.testing.assert_allclose(track_roll_cost(np.array([[0., 0.], [2., -2.], [1., 0.]])),
@@ -213,8 +224,25 @@ class SteeringRegularizationTests(unittest.TestCase):
         self.assertEqual(old["track_roll_velocity"], 0.)
         self.assertEqual(old["steering_posture"], 0.)
         self.assertEqual(old["pitch_velocity_ratio"], .15)
+        self.assertEqual(old["joint_target_ratio"], 0.)
         cfg = RewardConfig()
         self.assertEqual(saved_reward_config({"reward_config": cfg.spec()}), cfg.spec())
+
+    @unittest.skipIf(torch is None, "PyTorch unavailable")
+    def test_reward_gradients_directly_reach_requested_joint_angles(self):
+        from tgi_snake.learning import Geometry, Terrain, CONTACT, STATE, reward
+        geometry = Geometry()
+        terrain = Terrain(OpenTerrain(7, 0))
+        s = torch.zeros(1, STATE)
+        s[:, 2] = .3
+        s[:, 3:12] = torch.eye(3).flatten()
+        a = torch.tensor([[.2, .4, -.6, .5, -.3, .2]], requires_grad=True)
+        result = reward(s, s, a, terrain, geometry, torch.zeros(1, CONTACT, 3),
+                        ground_force=torch.zeros(1, 3), contact_age=torch.zeros(1, dtype=torch.long),
+                        remaining_seconds=torch.full((1,), 5.))
+        result.value.sum().backward()
+        self.assertTrue((a.grad[0, 1:5] * a[0, 1:5] < 0).all())
+        torch.testing.assert_close(a.grad[0, [0, 5]], torch.zeros(2))
 
     @unittest.skipIf(torch is None, "PyTorch unavailable")
     def test_articulated_local_axis_and_steering_gradient(self):

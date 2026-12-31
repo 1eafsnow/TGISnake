@@ -297,7 +297,8 @@ def main():
                 f"**地图种子：** {corridor.seed} · **目标距离：** {np.linalg.norm(s[:2]-corridor.goal):.2f} m\n\n"
                 f"**任务进度：** {progress-corridor.progress_start:.2f} / {corridor.goal_station-corridor.progress_start:.2f} m\n\n"
                 f"**履带目标 / 实际（rad/s）：** {targets[0]*TRACK_SPEED_LIMIT:.1f}, {targets[5]*TRACK_SPEED_LIMIT:.1f} / {s[26]:.1f}, {s[27]:.1f}\n\n"
-                f"**四关节目标（°）：** " + ", ".join(f"{v:+.1f}" for v in angles)
+                f"**四关节目标（°）：** " + ", ".join(f"{v:+.1f}" for v in angles) +
+                "\n\n**实际四关节（°）：** " + ", ".join(f"{v:+.1f}" for v in np.rad2deg(s[18:22]))
             )
             flags = np.concatenate((values[:3] > config.ground_contact_threshold,
                                     values[3:3+len(shells)] > config.impact_threshold,
