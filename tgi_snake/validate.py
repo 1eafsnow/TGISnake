@@ -107,7 +107,9 @@ def main():
         physics_substeps(args.physics_hz)
     except ValueError as error:
         p.error(str(error))
-    saved_rewards = checkpoint.get("reward_config", {})
+    saved_rewards = dict(checkpoint.get("reward_config", {}))
+    # Older checkpoints have only the angle cost; preserve their reward at evaluation.
+    saved_rewards.setdefault("pitch_velocity_ratio", 0.0)
     if args.terrain_mode is None:
         args.terrain_mode = train_cfg.get("terrain_mode", "open")
     if args.obstacles is None:

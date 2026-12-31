@@ -1,9 +1,9 @@
 """AME2-style goal reward and consecutive floor-contact termination."""
 from dataclasses import asdict, dataclass
 import math
-from .control import Q_TARGET_LIMIT
+from .control import Q_TARGET_LIMIT, JOINT_SPEED_LIMIT
 
-REWARD_VERSION = "ame2_goal_pitch_posture_v10"
+REWARD_VERSION = "ame2_goal_flat_pitch_v11"
 
 
 @dataclass(frozen=True)
@@ -19,8 +19,9 @@ class RewardConfig:
     action_rate: float = 0.1
     power: float = 0.002
     joint_velocity: float = 0.002
-    pitch_posture: float = 0.75
-    pitch_obstacle_floor: float = 0.15
+    pitch_posture: float = 2.0
+    pitch_velocity_ratio: float = 0.15
+    pitch_obstacle_floor: float = 0.06
     pitch_flat_height: float = 0.025
     pitch_rough_height: float = 0.12
     impact: float = 2.0
@@ -79,3 +80,17 @@ def impact_cost(xp, shell_force_magnitude, config):
 
 def joint_limit_cost(xp, joint_angles, config):
     return (xp.clip(xp.abs(joint_angles) - config.joint_limit_threshold, 0.0, None) ** 2).sum(-1)
+
+
+def pitch_terrain_weight(xp, variation, config):
+    """Keep strong posture regularization on flat terrain, relax on obstacles."""
+    rough = xp.clip((variation - config.pitch_flat_height)
+                    / (config.pitch_rough_height - config.pitch_flat_height), 0.0, 1.0)
+    return 1.0 - (1.0 - config.pitch_obstacle_floor) * rough
+
+
+def pitch_regularization(angles, velocities, weight, config):
+    """Normalized angle and movement costs for the two pitch joints only."""
+    pose = ((angles / Q_TARGET_LIMIT) ** 2).mean(-1)
+    motion = ((velocities / JOINT_SPEED_LIMIT) ** 2).mean(-1)
+    return weight * (pose + config.pitch_velocity_ratio * motion)

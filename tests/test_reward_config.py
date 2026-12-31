@@ -170,5 +170,28 @@ class RewardConfigTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(force.grad).all())
 
 
+
+class PitchRegularizationTests(unittest.TestCase):
+    def test_flat_pitch_weight_and_obstacle_relaxation(self):
+        from tgi_snake.reward_config import pitch_terrain_weight, pitch_regularization
+        cfg = RewardConfig()
+        weight = pitch_terrain_weight(np, np.array([0., .025, .12]), cfg)
+        np.testing.assert_allclose(weight, [1., 1., .06])
+        angle = np.full((3, 2), np.pi / 4)
+        zero = np.zeros_like(angle)
+        costs = cfg.pitch_posture * pitch_regularization(angle, zero, weight, cfg)
+        np.testing.assert_allclose(costs, [.5, .5, .03])
+        old_obstacle_cost = .75 * .15 * .25
+        self.assertAlmostEqual(costs[-1], old_obstacle_cost, delta=.003)
+
+    def test_motion_cost_and_zero_neutral(self):
+        from tgi_snake.reward_config import pitch_regularization
+        cfg = RewardConfig()
+        angles = np.zeros((2, 2))
+        velocities = np.array([[0., 0.], [5., -5.]])
+        costs = cfg.pitch_posture * pitch_regularization(angles, velocities, np.ones(2), cfg)
+        np.testing.assert_allclose(costs, [0., .3])
+
+
 if __name__ == "__main__":
     unittest.main()

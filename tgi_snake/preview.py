@@ -48,6 +48,8 @@ def main():
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=True) if args.checkpoint else None
     train_cfg = checkpoint.get("args", {}) if checkpoint else {}
     saved_rewards = dict(checkpoint.get("reward_config", {})) if checkpoint else {}
+    if checkpoint is not None:
+        saved_rewards.setdefault("pitch_velocity_ratio", 0.0)
     if args.episode_seconds is None:
         args.episode_seconds = float(train_cfg.get("episode_steps", 3000)) * DT
     if args.fall_seconds is None:

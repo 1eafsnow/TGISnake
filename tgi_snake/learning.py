@@ -9,7 +9,8 @@ from .control import (
     TRACK_SPEED_LIMIT, TRACK_RADIUS, JOINT_TORQUE_LIMIT, Q_TARGET_LIMIT,
     POSITION_KP, VELOCITY_KP, JOINT_SPEED_LIMIT, TRACK_KP, TRACK_TORQUE_LIMIT, filter_action,
 )
-from .reward_config import RewardConfig, advance_contact, goal_scores, impact_cost, joint_limit_cost
+from .reward_config import (RewardConfig, advance_contact, goal_scores, impact_cost,
+                            joint_limit_cost, pitch_terrain_weight, pitch_regularization)
 from .floor_contact import GROUND_GROUPS, SHELL_GROUPS
 from typing import NamedTuple
 from .scan_config import OBS, scan_grid
@@ -361,11 +362,10 @@ def pitch_posture_cost(s, nxt, terrain, geometry, config):
         xy = s[:, None, :2] + probe[None, :, :1] * front[:, None] + probe[None, :, 1:] * lateral[:, None]
         height = terrain.query(xy)
         variation = height.amax(-1) - height.amin(-1)
-        rough = ((variation - config.pitch_flat_height)
-                 / (config.pitch_rough_height - config.pitch_flat_height)).clamp(0, 1)
-        weight = 1 - (1 - config.pitch_obstacle_floor) * rough
+        weight = pitch_terrain_weight(torch, variation, config)
     pitch = nxt[:, 18:22].index_select(1, geometry.pitch_joint_indices)
-    return weight * (pitch / Q_TARGET_LIMIT).square().mean(-1)
+    velocity = nxt[:, 22:26].index_select(1, geometry.pitch_joint_indices)
+    return pitch_regularization(pitch, velocity, weight, config)
 
 
 class RewardResult(NamedTuple):
